@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from unittest.mock import Mock, patch
-from pixivpy3 import AppPixivAPI
+from pixivink import AppPixivAPI
 
 from tests.utils import load_func_mockjson
 

@@ -15,12 +15,14 @@ from .utils import JsonDict, ParamDict, ParsedJson, PixivError, Response
 
 # @typechecked
 class BasePixivAPI:
+    """Shared HTTP, authentication and download methods for PixivInk clients."""
+
     client_id = "MOBrBDS8blbauoSck0ZfDbtuzpyT"
     client_secret = "lsACyCD94FhDUtGTXi3QzcFE2uU1hqtDaKeqrdwj"
     hash_secret = "28c1fdd170a5204386cb1313c7077b34f83e4aaf4aa829ce78c231e05b0bae2c"
 
     def __init__(self, **requests_kwargs: Any) -> None:
-        """Initialize requests kwargs if need be"""
+        """Configure the HTTP session and default request options."""
         self.user_id: int | str = 0
         self.access_token: str | None = None
         self.refresh_token: str | None = None
@@ -34,23 +36,23 @@ class BasePixivAPI:
         self.requests_kwargs = requests_kwargs
 
     def set_additional_headers(self, headers: ParamDict) -> None:
-        """Manually specify additional headers. will overwrite API default headers in case of collision"""
+        """Replace the default headers. Per-request headers take precedence."""
         self.additional_headers = CaseInsensitiveDict(headers)
 
     # 设置HTTP的Accept-Language (用于获取tags的对应语言translated_name)
     # language: en-us, zh-cn, ...
     def set_accept_language(self, language: str) -> None:
-        """Set header Accept-Language for all requests (useful for get tags.translated_name)"""
+        """Set the preferred language for translated tags."""
         self.additional_headers["Accept-Language"] = language
 
     @classmethod
     def parse_json(cls, json_str: str | bytes) -> ParsedJson:
-        """Parse str into JsonDict"""
+        """Decode JSON objects as dictionaries with attribute access."""
         return json.loads(json_str, object_hook=JsonDict)
 
     def require_auth(self) -> None:
         if self.access_token is None:
-            msg = "Authentication required! Call login() or set_auth() first!"
+            msg = "Authentication required. Call auth(refresh_token=...) or set_auth() first."
             raise PixivError(msg)
 
     def requests_call(
@@ -62,7 +64,7 @@ class BasePixivAPI:
         data: ParamDict | None = None,
         stream: bool = False,
     ) -> Response:
-        """Requests http/https call for Pixiv API"""
+        """Send an HTTP request to Pixiv."""
         merged_headers = self.additional_headers.copy()
         if headers:
             # Use the headers in the parameter to override the
@@ -122,7 +124,7 @@ class BasePixivAPI:
         refresh_token: str | None = None,
         headers: ParamDict = None,
     ) -> ParsedJson:
-        """Login with password, or use the refresh_token to acquire a new bearer token"""
+        """Authenticate with Pixiv and store the returned tokens on this client."""
         local_time = datetime.now().strftime("%Y-%m-%dT%H:%M:%S+00:00")
         headers_ = CaseInsensitiveDict(headers or {})
         headers_["x-client-time"] = local_time
@@ -204,7 +206,7 @@ class BasePixivAPI:
         fname: str | IO[bytes] | None = None,
         referer: str = "https://app-api.pixiv.net/",
     ) -> bool:
-        """Download image to file (use 6.0 app-api)"""
+        """Save an image to a path or binary stream. Return False for a skipped file."""
         if fname is not None and hasattr(fname, "write"):
             # A file-like object has been provided.
             file = fname

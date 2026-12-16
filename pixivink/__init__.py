@@ -1,4 +1,4 @@
-"""Pixiv API library"""
+"""PixivInk is an unofficial, synchronous Python client for the Pixiv App API."""
 
 from .aapi import AppPixivAPI
 from .bapi import ByPassSniApi

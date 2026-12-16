@@ -18,7 +18,7 @@ Response = requests.Response
 
 # @typechecked
 class PixivError(Exception):
-    """Pixiv API exception"""
+    """Report a PixivInk request, authentication or response error."""
 
     def __init__(
         self,
@@ -37,7 +37,7 @@ class PixivError(Exception):
 
 # @typechecked
 class JsonDict(dict):  # type: ignore[type-arg]
-    """general json object that allows attributes to be bound to and also behaves like a dict"""
+    """Expose JSON object keys as dictionary entries and attributes."""
 
     def __getattr__(self, attr: Any) -> Any:
         return self.get(attr)

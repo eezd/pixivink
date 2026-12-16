@@ -60,13 +60,15 @@ DateOrStr = Union[dt.date, str]
 # noinspection PyShadowingBuiltins
 # @typechecked
 class AppPixivAPI(BasePixivAPI):
+    """PixivInk client for illustrations, novels, users and bookmarks."""
+
     def __init__(self, **requests_kwargs: Any) -> None:
-        """Initialize requests kwargs if need be"""
+        """Pass default request options to the HTTP client."""
         super().__init__(**requests_kwargs)
 
     # noinspection HttpUrlsUsage
     def set_api_proxy(self, proxy_hosts: str = "http://app-api.pixivlite.com") -> None:
-        """Set proxy hosts: eg pixivlite.com"""
+        """Set the base URL for Pixiv App API requests."""
         self.hosts = proxy_hosts
 
     # Check auth and set BearerToken to headers
@@ -137,6 +139,7 @@ class AppPixivAPI(BasePixivAPI):
     # 返回翻页用参数
     @classmethod
     def parse_qs(cls, next_url: str | None) -> dict[str, Any] | None:
+        """Extract the next page parameters, or return None at the end."""
         if next_url is None:
             return None
 
@@ -287,7 +290,7 @@ class AppPixivAPI(BasePixivAPI):
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self.parse_result(r)
 
-    # 作品详情 (类似PAPI.works(),iOS中未使用)
+    # 插画或漫画详情
     def illust_detail(self, illust_id: int | str, req_auth: bool = True) -> ParsedJson:
         url = f"{self.hosts}/v1/illust/detail"
         params = {

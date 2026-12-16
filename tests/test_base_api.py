@@ -8,8 +8,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pixivpy3 import PixivError
-from pixivpy3.api import BasePixivAPI
+from pixivink import PixivError
+from pixivink.api import BasePixivAPI
 
 if typing.TYPE_CHECKING:
     from tests.conftest import ResponseFixture
@@ -177,8 +177,8 @@ class TestBasePixivAPI:
         with pytest.raises(PixivError):
             api.require_auth()
 
-    @patch("pixivpy3.api.open")
-    @patch("pixivpy3.api.shutil")
+    @patch("pixivink.api.open")
+    @patch("pixivink.api.shutil")
     @patch("cloudscraper.create_scraper")
     def test_download(
         self,

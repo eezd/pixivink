@@ -1,5 +1,5 @@
 import pydantic
-from pixivpy3 import AppPixivAPI
+from pixivink import AppPixivAPI
 
 print(f"Current pydantic=={pydantic.__version__}")
 _PYDANTIC_MAJOR_VERSION = int(pydantic.__version__.split(".")[0])

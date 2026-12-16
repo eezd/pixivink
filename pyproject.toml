@@ -1,11 +1,12 @@
 [tool.poetry]
-name = "pixivpy3"
+name = "pixivink"
 version = "3.13.0"
-description = "Pixiv API for Python (with 6.x AppAPI supported)"
+description = "Unofficial Python client for the Pixiv App API to search illustrations, browse novels and download images."
 authors = ["upbit <rmusique@gmail.com>"]
+maintainers = ["eezd"]
 license = "Unlicense"
 readme = "README.md"
-keywords = ["pixiv", "api", "pixivapi"]
+keywords = ["pixivink", "pixiv", "illustration", "manga", "novel"]
 classifiers = [
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
@@ -16,7 +17,11 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
 ]
-homepage = "https://github.com/upbit/pixivpy"
+homepage = "https://git.134333.xyz/eezd/pixivink"
+repository = "https://git.134333.xyz/eezd/pixivink"
+
+[tool.poetry.urls]
+"Issues" = "https://git.134333.xyz/eezd/pixivink/issues"
 
 [tool.poetry.dependencies]
 python = "^3.8.1"

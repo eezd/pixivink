@@ -1,53 +1,39 @@
 #!/usr/bin/env python
+"""Explore PixivInk queries for illustrations, authors and novels."""
+
 from __future__ import annotations
 
+import os
 import sys
 import time
 from typing import Any
 
-from pixivpy3 import AppPixivAPI, PixivError
+from pixivink import AppPixivAPI, PixivError
 
 sys.dont_write_bytecode = True
 
-# get your refresh_token, and replace _REFRESH_TOKEN
-#  https://github.com/upbit/pixivpy/issues/158#issuecomment-778919084
-_REFRESH_TOKEN = "<your_refresh_token>"
+# Enabling this example adds a bookmark to the authenticated account.
 _TEST_WRITE = False
 
-# If a special network environment is meet, please configure requests as you need.
-# Otherwise, just keep it empty.
-_REQUESTS_KWARGS: dict[str, Any] = {
-    # 'proxies': {
-    #     'https': 'http://127.0.0.1:1087',
-    # },
-    # 'verify': False,       # PAPI use https, an easy way is disable requests SSL verify
-}
-
-
-# AppAPI start
+# Optional request settings shared by all PixivInk calls in this example.
+_REQUESTS_KWARGS: dict[str, Any] = {}
 
 
 def appapi_illust(aapi: AppPixivAPI) -> None:
     json_result = aapi.illust_detail(59580629)
     print(json_result)
     illust = json_result.illust
-    print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+    print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
     json_result = aapi.illust_comments(59580629)
     print(json_result)
-
-    # (2020/01/28) Comment because 51815717 is deleted
-    # json_result = aapi.ugoira_metadata(51815717)
-    # print(json_result)
-    # metadata = json_result.ugoira_metadata
-    # print(f">>> frames={len(metadata.frames)} {metadata.zip_urls.medium}")
 
 
 def appapi_recommend(aapi: AppPixivAPI) -> None:
     json_result = aapi.illust_recommended(bookmark_illust_ids=[59580629])
     print(json_result)
     illust = json_result.illusts[0]
-    print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+    print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
     # get next page
     next_qs = aapi.parse_qs(json_result.next_url)
@@ -55,12 +41,12 @@ def appapi_recommend(aapi: AppPixivAPI) -> None:
         json_result = aapi.illust_recommended(**next_qs)
         # print(json_result)
         illust = json_result.illusts[0]
-        print(f"  > {illust.title}, origin url: {illust.image_urls.large}")
+        print(f"  > {illust.title}, large preview: {illust.image_urls.large}")
 
     json_result = aapi.illust_related(59580629)
     print(json_result)
     illust = json_result.illusts[0]
-    print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+    print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
     # get next page
     next_qs = aapi.parse_qs(json_result.next_url)
@@ -68,7 +54,7 @@ def appapi_recommend(aapi: AppPixivAPI) -> None:
         json_result = aapi.illust_related(**next_qs)
         # print(json_result)
         illust = json_result.illusts[0]
-        print(f"  > {illust.title}, origin url: {illust.image_urls.large}")
+        print(f"  > {illust.title}, large preview: {illust.image_urls.large}")
 
 
 def appapi_users(aapi: AppPixivAPI) -> None:
@@ -80,7 +66,7 @@ def appapi_users(aapi: AppPixivAPI) -> None:
     json_result = aapi.user_illusts(275527)
     print(json_result)
     illust = json_result.illusts[0]
-    print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+    print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
     # get next page
     next_qs = aapi.parse_qs(json_result.next_url)
@@ -88,12 +74,12 @@ def appapi_users(aapi: AppPixivAPI) -> None:
         json_result = aapi.user_illusts(**next_qs)
         # print(json_result)
         illust = json_result.illusts[0]
-        print(f"  > {illust.title}, origin url: {illust.image_urls.large}")
+        print(f"  > {illust.title}, large preview: {illust.image_urls.large}")
 
     json_result = aapi.user_bookmarks_illust(2088434)
     print(json_result)
     illust = json_result.illusts[0]
-    print(f"  > {illust.title}, origin url: {illust.image_urls.large}")
+    print(f"  > {illust.title}, large preview: {illust.image_urls.large}")
 
     json_result = aapi.user_bookmarks_novel(42862448)
     print(json_result)
@@ -138,7 +124,7 @@ def appapi_search(aapi: AppPixivAPI) -> None:
     json_result = aapi.search_illust(first_tag, search_target="partial_match_for_tags")
     print(json_result)
     illust = json_result.illusts[0]
-    print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+    print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
     # get next page
     next_qs = aapi.parse_qs(json_result.next_url)
@@ -146,13 +132,13 @@ def appapi_search(aapi: AppPixivAPI) -> None:
         json_result = aapi.search_illust(**next_qs)
         # print(json_result)
         illust = json_result.illusts[0]
-        print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+        print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
     # novel
     json_result = aapi.search_novel("FGO", search_target="keyword")
     print(json_result)
     novel = json_result.novels[0]
-    print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+    print(f">>> {novel.title}, cover: {novel.image_urls.large}")
 
     # get next page
     next_qs = aapi.parse_qs(json_result.next_url)
@@ -160,7 +146,7 @@ def appapi_search(aapi: AppPixivAPI) -> None:
         json_result = aapi.search_novel(**next_qs)
         # print(json_result)
         novel = json_result.novels[0]
-        print(f">>> {novel.title}, origin url: {novel.image_urls['large']}")
+        print(f">>> {novel.title}, cover: {novel.image_urls.large}")
 
     json_result = aapi.search_illust(
         "AI生成", search_target="exact_match_for_tags", search_ai_type=0
@@ -178,7 +164,7 @@ def appapi_user_search(aapi: AppPixivAPI) -> None:
     json_result = aapi.search_user(name)
     print(json_result)
     illust = json_result.user_previews[0].illusts[0]
-    print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+    print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
     # get next page
     next_qs = aapi.parse_qs(json_result.next_url)
@@ -186,14 +172,14 @@ def appapi_user_search(aapi: AppPixivAPI) -> None:
         json_result = aapi.search_user(**next_qs)
         # print(json_result)
         illust = json_result.user_previews[0].illusts[0]
-        print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+        print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
 
 def appapi_ranking(aapi: AppPixivAPI) -> None:
     json_result = aapi.illust_ranking("day_male")
     print(json_result)
     illust = json_result.illusts[0]
-    print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+    print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
     # get next page
     next_qs = aapi.parse_qs(json_result.next_url)
@@ -201,20 +187,20 @@ def appapi_ranking(aapi: AppPixivAPI) -> None:
         json_result = aapi.illust_ranking(**next_qs)
         # print(json_result)
         illust = json_result.illusts[0]
-        print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+        print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
     # 2016-07-15 日的过去一周排行
     json_result = aapi.illust_ranking("week", date="2016-07-15")
     print(json_result)
     illust = json_result.illusts[0]
-    print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+    print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
 
 def appapi_auth_api(aapi: AppPixivAPI) -> None:
     json_result = aapi.illust_follow(req_auth=True)
     print(json_result)
     illust = json_result.illusts[0]
-    print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+    print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
     # get next page
     next_qs = aapi.parse_qs(json_result.next_url)
@@ -222,12 +208,12 @@ def appapi_auth_api(aapi: AppPixivAPI) -> None:
         json_result = aapi.illust_follow(req_auth=True, **next_qs)
         # print(json_result)
         illust = json_result.illusts[0]
-        print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+        print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
     json_result = aapi.illust_recommended(req_auth=True)
     print(json_result)
     illust = json_result.illusts[0]
-    print(f">>> {illust.title}, origin url: {illust.image_urls.large}")
+    print(f">>> {illust.title}, large preview: {illust.image_urls.large}")
 
 
 def appapi_bookmark_add(aapi: AppPixivAPI) -> None:
@@ -290,9 +276,8 @@ def appapi_novel(aapi: AppPixivAPI) -> None:
         )
 
     novel_id = 12438689
-    json_result = aapi.novel_detail(novel_id)
-    print(json_result)
-    novel = json_result.novel
+    novel = aapi.novel_detail(novel_id)
+    print(novel)
     print(
         f">>> {novel.title}, text_length: {novel.text_length}, series: {novel.series}"
     )
@@ -324,13 +309,12 @@ def appapi_novel(aapi: AppPixivAPI) -> None:
 
 
 def main() -> None:
-    # app-api
     aapi = AppPixivAPI(**_REQUESTS_KWARGS)
 
     er: Exception | None = None
     for _ in range(3):
         try:
-            aapi.auth(refresh_token=_REFRESH_TOKEN)
+            aapi.auth(refresh_token=os.environ["PIXIV_REFRESH_TOKEN"])
             break
         except PixivError as e:
             er = e
@@ -345,7 +329,8 @@ def main() -> None:
     appapi_search(aapi)
     appapi_user_search(aapi)
     appapi_ranking(aapi)
-    appapi_bookmark_add(aapi)
+    if _TEST_WRITE:
+        appapi_bookmark_add(aapi)
     appapi_novel(aapi)
 
     appapi_auth_api(aapi)

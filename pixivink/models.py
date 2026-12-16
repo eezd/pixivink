@@ -1,3 +1,5 @@
+"""PixivInk response models for Pydantic 1.x and 2.x."""
+
 from typing import Any, List, Optional, TypeVar, Union
 
 import pydantic
@@ -74,6 +76,8 @@ ModelT = TypeVar("ModelT", bound=BaseModel)
 
 
 class BasePixivpyModel(BaseModel):
+    """Base class for PixivInk responses with attribute and key access."""
+
     if _PYDANTIC_MAJOR_VERSION == 2:
         model_config = ConfigDict(
             extra="allow",  # set `forbid` to detect extra fields and update models

@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 # @typechecked
 class ByPassSniApi(AppPixivAPI):
     def __init__(self, **requests_kwargs: Any) -> None:
-        """Initialize requests kwargs if need be"""
+        """Configure the HTTP session and default request options."""
         super(AppPixivAPI, self).__init__(**requests_kwargs)
         session = requests.Session()
         session.mount("https://", host_header_ssl.HostHeaderSSLAdapter())
