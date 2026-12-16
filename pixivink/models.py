@@ -117,7 +117,7 @@ class UserInfo(BasePixivpyModel):
     account: str
     profile_image_urls: ProfileImageUrls
     comment: Optional[str] = None  # present only on `user_detail` endpoint
-    is_followed: Optional[bool]
+    is_followed: Optional[bool] = None
     is_access_blocking_user: Optional[bool] = None
     is_accept_request: Optional[bool] = (
         None  # present only on `user_following` and `user_follower` endpoint
@@ -150,7 +150,7 @@ class Profile(BasePixivpyModel):
     total_illust_bookmarks_public: int
     total_illust_series: int
     total_novel_series: int
-    background_image_url: str
+    background_image_url: Optional[str] = None
     twitter_account: str
     twitter_url: Optional[str]
     pawoo_url: Optional[str]
@@ -322,7 +322,7 @@ class SearchNovel(BasePixivpyModel):
     novels: List[NovelInfo]
     next_url: Optional[str]
     search_span_limit: int
-    show_ai: bool
+    show_ai: Optional[bool] = None
 
 
 class MetaSinglePage(BasePixivpyModel):
@@ -367,7 +367,7 @@ class SearchIllustrations(BasePixivpyModel):
     illusts: List[IllustrationInfo]
     next_url: Optional[str]
     search_span_limit: int
-    show_ai: bool
+    show_ai: Optional[bool] = None
 
 
 class UserBookmarksIllustrations(BasePixivpyModel):

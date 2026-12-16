@@ -24,12 +24,14 @@ class PixivError(Exception):
         self,
         reason: str,
         header: dict[str, Any] | CaseInsensitiveDict[Any] | None = None,
-        body: str | None = None,
+        body: Any = None,
+        status_code: int | None = None,
     ) -> None:
         self.reason = str(reason)
         self.header = header
         self.body = body
-        super(Exception, self).__init__(self, reason)
+        self.status_code = status_code
+        super().__init__(self.reason)
 
     def __str__(self) -> str:
         return self.reason

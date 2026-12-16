@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 import urllib.parse as up
 from typing import Any, Literal, Union
@@ -16,12 +17,13 @@ try:
 except ImportError:
     from typing_extensions import TypeAlias
 
+from pydantic import ValidationError
 from requests.structures import CaseInsensitiveDict
 
 from . import models
 from .api import BasePixivAPI
 from .models import ModelT
-from .utils import ParamDict, ParsedJson, PixivError, Response
+from .utils import JsonDict, ParamDict, ParsedJson, PixivError, Response
 
 # from typeguard import typechecked
 _FILTER: TypeAlias = Literal["for_ios", ""]
@@ -45,7 +47,12 @@ _MODE: TypeAlias = Literal[
     "",
 ]
 _SEARCH_TARGET: TypeAlias = Literal[
-    "partial_match_for_tags", "exact_match_for_tags", "title_and_caption", "keyword", ""
+    "partial_match_for_tags",
+    "exact_match_for_tags",
+    "title_and_caption",
+    "keyword",
+    "text",
+    "",
 ]
 _SORT: TypeAlias = Literal["date_desc", "date_asc", "popular_desc", ""]
 _DURATION: TypeAlias = Literal[
@@ -54,6 +61,19 @@ _DURATION: TypeAlias = Literal[
 _BOOL: TypeAlias = Literal["true", "false"]
 
 DateOrStr = Union[dt.date, str]
+
+# Empty filters can override endpoint defaults. Ignore blank cursors and IDs.
+_ALLOW_BLANK = {
+    "filter",
+    "type",
+    "restrict",
+    "content_type",
+    "sort",
+    "mode",
+    "search_target",
+    "duration",
+    "tag",
+}
 
 
 # App-API (6.x - app-api.pixiv.net)
@@ -97,41 +117,31 @@ class AppPixivAPI(BasePixivAPI):
         return self.requests_call(method, url, headers_, params, data)
 
     def parse_result(self, res: Response) -> ParsedJson:
-        try:
-            return self.parse_json(res.text)
-        except Exception as e:  # noqa: BLE001
-            msg = f"parse_json() error: {e}"
-            raise PixivError(msg, header=res.headers, body=res.text) from None
+        return self._json_response(res)
 
     def _load_result(self, res: Response, model: type[ModelT], /) -> ModelT:
-        json_data = self.parse_result(res)
+        return self._load_model(self.parse_result(res), model, res)
 
-        try:
-            return model.model_validate(json_data)
-        except Exception as e:
-            msg = f"_load_result() error: {e}"
-            raise PixivError(msg, header=res.headers, body=json_data) from e
-
-    @classmethod
-    def _load_model(cls, data: ParsedJson, model: type[ModelT], /) -> ModelT:
+    @staticmethod
+    def _load_model(data: ParsedJson, model: type[ModelT], res: Response) -> ModelT:
         try:
             return model.model_validate(data)
-        except Exception as e:
-            msg = f"_load_model() error: {e}"
-            raise PixivError(msg, body=data) from e
+        except ValidationError as e:
+            msg = f"Invalid {model.__name__} response."
+            raise PixivError(msg, res.headers, data, res.status_code) from e
 
     @classmethod
     def format_bool(cls, bool_value: bool | str | None) -> _BOOL:
         if isinstance(bool_value, bool):
             return "true" if bool_value else "false"
-        if bool_value in {"true", "True"}:
+        if isinstance(bool_value, str) and bool_value.lower() in {"true", "1"}:
             return "true"
         return "false"
 
     @classmethod
     def _format_date(cls, date: DateOrStr) -> str:
-        if isinstance(date, dt.datetime):
-            return date.strftime("%Y-%m-%d")
+        if isinstance(date, dt.date):
+            return dt.date.isoformat(date)
         # `Pixiv` raises an error if the date is not in the format `YYYY-MM-DD`
         assert isinstance(date, str)
         return date
@@ -140,21 +150,27 @@ class AppPixivAPI(BasePixivAPI):
     @classmethod
     def parse_qs(cls, next_url: str | None) -> dict[str, Any] | None:
         """Extract the next page parameters, or return None at the end."""
-        if next_url is None:
+        if not next_url:
             return None
 
         result_qs: dict[str, str | list[str]] = {}
         query = up.urlparse(next_url).query
 
-        for key, value in up.parse_qs(query).items():
-            # merge seed_illust_ids[] liked PHP params to array
+        for key, value in up.parse_qsl(query, keep_blank_values=True):
+            if not key or (not value and key not in _ALLOW_BLANK):
+                continue
+            # Preserve the order of both viewed[] and viewed[0], viewed[1].
             if "[" in key and key.endswith("]"):
-                # keep the origin sequence, just ignore array length
-                result_qs[key.split("[")[0]] = value
+                name = key.split("[", 1)[0]
+                values = result_qs.get(name)
+                if isinstance(values, list):
+                    values.append(value)
+                else:
+                    result_qs[name] = [value]
             else:
-                result_qs[key] = value[-1]
+                result_qs[key] = value
 
-        return result_qs
+        return result_qs if any(result_qs.values()) else None
 
     # 用户详情
     def user_detail(
@@ -188,7 +204,7 @@ class AppPixivAPI(BasePixivAPI):
         }
         if type is not None:
             params["type"] = type
-        if offset:
+        if offset is not None:
             params["offset"] = offset
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self._load_result(r, models.UserIllustrations)
@@ -210,9 +226,9 @@ class AppPixivAPI(BasePixivAPI):
             "restrict": restrict,
             "filter": filter,
         }
-        if max_bookmark_id:
+        if max_bookmark_id is not None:
             params["max_bookmark_id"] = max_bookmark_id
-        if tag:
+        if tag is not None:
             params["tag"] = tag
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self._load_result(r, models.UserBookmarksIllustrations)
@@ -233,9 +249,9 @@ class AppPixivAPI(BasePixivAPI):
             "restrict": restrict,
             "filter": filter,
         }
-        if max_bookmark_id:
+        if max_bookmark_id is not None:
             params["max_bookmark_id"] = max_bookmark_id
-        if tag:
+        if tag is not None:
             params["tag"] = tag
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self._load_result(r, models.UserBookmarksNovel)
@@ -267,7 +283,7 @@ class AppPixivAPI(BasePixivAPI):
         params = {
             "filter": filter,
         }
-        if offset:
+        if offset is not None:
             params["offset"] = offset  # type: ignore[assignment]
 
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
@@ -285,7 +301,7 @@ class AppPixivAPI(BasePixivAPI):
         params: dict[str, str | int] = {
             "restrict": restrict,
         }
-        if offset:
+        if offset is not None:
             params["offset"] = offset
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self.parse_result(r)
@@ -307,16 +323,31 @@ class AppPixivAPI(BasePixivAPI):
         include_total_comments: str | bool | None = None,
         req_auth: bool = True,
     ) -> ParsedJson:
-        url = f"{self.hosts}/v1/illust/comments"
+        """Fetch comments. Pixiv v3 no longer supplies a total count."""
+        url = f"{self.hosts}/v3/illust/comments"
         params = {
             "illust_id": illust_id,
         }
-        if offset:
+        if offset is not None:
             params["offset"] = offset
-        if include_total_comments:
-            params["include_total_comments"] = self.format_bool(include_total_comments)
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
-        return self.parse_result(r)
+        page = self.parse_result(r)
+        if (
+            not isinstance(page, dict)
+            or not isinstance(page.get("comments"), list)
+            or any(not isinstance(item, dict) for item in page["comments"])
+            or (
+                page.get("next_url") is not None
+                and not isinstance(page["next_url"], str)
+            )
+        ):
+            raise PixivError(
+                "Invalid illustration comments response.",
+                r.headers,
+                page,
+                r.status_code,
+            )
+        return page
 
     # 相关作品列表
     def illust_related(
@@ -334,7 +365,7 @@ class AppPixivAPI(BasePixivAPI):
             "filter": filter,
             "offset": offset,
         }
-        if isinstance(seed_illust_ids, str):
+        if isinstance(seed_illust_ids, (int, str)):
             params["seed_illust_ids[]"] = [seed_illust_ids]
         elif isinstance(seed_illust_ids, list):
             params["seed_illust_ids[]"] = seed_illust_ids
@@ -357,10 +388,11 @@ class AppPixivAPI(BasePixivAPI):
         offset: int | str | None = None,
         include_ranking_illusts: str | bool | None = None,
         bookmark_illust_ids: str | list[int | str] | None = None,
-        include_privacy_policy: str | list[int | str] | None = None,
+        include_privacy_policy: bool | str | list[int | str] | None = None,
         viewed: str | list[str] | None = None,
         req_auth: bool = True,
     ) -> ParsedJson:
+        """Fetch recommendations. Only the logged-out endpoint uses bookmark_illust_ids."""
         if req_auth:
             url = f"{self.hosts}/v1/illust/recommended"
         else:
@@ -370,15 +402,15 @@ class AppPixivAPI(BasePixivAPI):
             "include_ranking_label": self.format_bool(include_ranking_label),
             "filter": filter,
         }
-        if max_bookmark_id_for_recommend:
+        if max_bookmark_id_for_recommend is not None:
             params["max_bookmark_id_for_recommend"] = max_bookmark_id_for_recommend
-        if min_bookmark_id_for_recent_illust:
+        if min_bookmark_id_for_recent_illust is not None:
             params["min_bookmark_id_for_recent_illust"] = (
                 min_bookmark_id_for_recent_illust
             )
-        if offset:
+        if offset is not None:
             params["offset"] = offset
-        if include_ranking_illusts:
+        if include_ranking_illusts is not None:
             params["include_ranking_illusts"] = self.format_bool(
                 include_ranking_illusts
             )
@@ -394,8 +426,12 @@ class AppPixivAPI(BasePixivAPI):
                 else bookmark_illust_ids
             )
 
-        if include_privacy_policy:
-            params["include_privacy_policy"] = include_privacy_policy
+        if include_privacy_policy is not None:
+            params["include_privacy_policy"] = (
+                self.format_bool(include_privacy_policy)
+                if isinstance(include_privacy_policy, bool)
+                else include_privacy_policy
+            )
 
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self.parse_result(r)
@@ -412,9 +448,9 @@ class AppPixivAPI(BasePixivAPI):
         params = {
             "novel_id": novel_id,
         }
-        if offset:
+        if offset is not None:
             params["offset"] = offset
-        if include_total_comments:
+        if include_total_comments is not None:
             params["include_total_comments"] = self.format_bool(include_total_comments)
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self._load_result(r, models.NovelComments)
@@ -428,7 +464,7 @@ class AppPixivAPI(BasePixivAPI):
         include_ranking_novels: str | bool | None = None,
         already_recommended: str | list[str] | None = None,
         max_bookmark_id_for_recommend: int | str | None = None,
-        include_privacy_policy: str | list[int | str] | None = None,
+        include_privacy_policy: bool | str | list[int | str] | None = None,
         req_auth: bool = True,
     ) -> ParsedJson:
         url = f"{self.hosts}/v1/novel/recommended"
@@ -436,11 +472,11 @@ class AppPixivAPI(BasePixivAPI):
             "include_ranking_label": self.format_bool(include_ranking_label),
             "filter": filter,
         }
-        if offset:
+        if offset is not None:
             params["offset"] = offset
-        if include_ranking_novels:
+        if include_ranking_novels is not None:
             params["include_ranking_novels"] = self.format_bool(include_ranking_novels)
-        if max_bookmark_id_for_recommend:
+        if max_bookmark_id_for_recommend is not None:
             params["max_bookmark_id_for_recommend"] = max_bookmark_id_for_recommend
         if already_recommended:
             if isinstance(already_recommended, str):
@@ -449,8 +485,12 @@ class AppPixivAPI(BasePixivAPI):
                 params["already_recommended"] = ",".join(
                     str(iid) for iid in already_recommended
                 )
-        if include_privacy_policy:
-            params["include_privacy_policy"] = include_privacy_policy
+        if include_privacy_policy is not None:
+            params["include_privacy_policy"] = (
+                self.format_bool(include_privacy_policy)
+                if isinstance(include_privacy_policy, bool)
+                else include_privacy_policy
+            )
 
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self.parse_result(r)
@@ -475,7 +515,7 @@ class AppPixivAPI(BasePixivAPI):
         }
         if date:
             params["date"] = self._format_date(date)
-        if offset:
+        if offset is not None:
             params["offset"] = offset
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self.parse_result(r)
@@ -524,11 +564,11 @@ class AppPixivAPI(BasePixivAPI):
             params["start_date"] = self._format_date(start_date)
         if end_date:
             params["end_date"] = self._format_date(end_date)
-        if duration:
+        if duration is not None:
             params["duration"] = duration
-        if search_ai_type:
+        if search_ai_type is not None:
             params["search_ai_type"] = search_ai_type
-        if offset:
+        if offset is not None:
             params["offset"] = offset
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self._load_result(r, models.SearchIllustrations)
@@ -547,8 +587,8 @@ class AppPixivAPI(BasePixivAPI):
         word: str,
         search_target: _SEARCH_TARGET = "partial_match_for_tags",
         sort: _SORT = "date_desc",
-        merge_plain_keyword_results: _BOOL = "true",
-        include_translated_tag_results: _BOOL = "true",
+        merge_plain_keyword_results: _BOOL | bool = "true",
+        include_translated_tag_results: _BOOL | bool = "true",
         start_date: DateOrStr | None = None,
         end_date: DateOrStr | None = None,
         filter: str | None = None,
@@ -560,8 +600,12 @@ class AppPixivAPI(BasePixivAPI):
         params: dict[str, Any] = {
             "word": word,
             "search_target": search_target,
-            "merge_plain_keyword_results": merge_plain_keyword_results,
-            "include_translated_tag_results": include_translated_tag_results,
+            "merge_plain_keyword_results": self.format_bool(
+                merge_plain_keyword_results
+            ),
+            "include_translated_tag_results": self.format_bool(
+                include_translated_tag_results
+            ),
             "sort": sort,
             "filter": filter,
         }
@@ -569,9 +613,9 @@ class AppPixivAPI(BasePixivAPI):
             params["start_date"] = self._format_date(start_date)
         if end_date:
             params["end_date"] = self._format_date(end_date)
-        if search_ai_type:
+        if search_ai_type is not None:
             params["search_ai_type"] = search_ai_type
-        if offset:
+        if offset is not None:
             params["offset"] = offset
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self._load_result(r, models.SearchNovel)
@@ -591,9 +635,9 @@ class AppPixivAPI(BasePixivAPI):
             "sort": sort,
             "filter": filter,
         }
-        if duration:
+        if duration is not None:
             params["duration"] = duration
-        if offset:
+        if offset is not None:
             params["offset"] = offset
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self.parse_result(r)
@@ -664,10 +708,14 @@ class AppPixivAPI(BasePixivAPI):
 
     # 设置用户选项中是否展现AI生成作品
     def user_edit_ai_show_settings(
-        self, setting: _BOOL, req_auth: bool = True
+        self, setting: _BOOL | bool, req_auth: bool = True
     ) -> ParsedJson:
         url = f"{self.hosts}/v1/user/ai-show-settings/edit"
-        data = {"show_ai": setting}
+        data = {
+            "show_ai": self.format_bool(setting)
+            if isinstance(setting, bool)
+            else setting
+        }
         r = self.no_auth_requests_call("POST", url, data=data, req_auth=req_auth)
         return self.parse_result(r)
 
@@ -684,7 +732,7 @@ class AppPixivAPI(BasePixivAPI):
             "user_id": user_id,
             "restrict": restrict,
         }
-        if offset:
+        if offset is not None:
             params["offset"] = offset
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self.parse_result(r)
@@ -702,7 +750,7 @@ class AppPixivAPI(BasePixivAPI):
             "user_id": user_id,
             "restrict": restrict,
         }
-        if offset:
+        if offset is not None:
             params["offset"] = offset
 
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
@@ -721,7 +769,7 @@ class AppPixivAPI(BasePixivAPI):
             "user_id": user_id,
             "filter": filter,
         }
-        if offset:
+        if offset is not None:
             params["offset"] = offset
 
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
@@ -738,7 +786,7 @@ class AppPixivAPI(BasePixivAPI):
         params = {
             "user_id": user_id,
         }
-        if offset:
+        if offset is not None:
             params["offset"] = offset
 
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
@@ -757,7 +805,7 @@ class AppPixivAPI(BasePixivAPI):
             "user_id": user_id,
             "filter": filter,
         }
-        if offset:
+        if offset is not None:
             params["offset"] = offset
 
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
@@ -788,7 +836,7 @@ class AppPixivAPI(BasePixivAPI):
             "user_id": user_id,
             "filter": filter,
         }
-        if offset:
+        if offset is not None:
             params["offset"] = offset
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self._load_result(r, models.UserNovels)
@@ -798,7 +846,7 @@ class AppPixivAPI(BasePixivAPI):
         self,
         series_id: int | str,
         filter: _FILTER = "for_ios",
-        last_order: str | None = None,
+        last_order: int | str | None = None,
         req_auth: bool = True,
     ) -> ParsedJson:
         url = f"{self.hosts}/v2/novel/series"
@@ -806,7 +854,7 @@ class AppPixivAPI(BasePixivAPI):
             "series_id": series_id,
             "filter": filter,
         }
-        if last_order:
+        if last_order is not None:
             params["last_order"] = last_order
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self.parse_result(r)
@@ -824,7 +872,8 @@ class AppPixivAPI(BasePixivAPI):
 
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         response_json = self.parse_result(r)
-        return self._load_model(response_json["novel"], models.NovelInfo)
+        novel = response_json.get("novel") if isinstance(response_json, dict) else None
+        return self._load_model(novel, models.NovelInfo, r)
 
     def novel_new(
         self,
@@ -836,7 +885,7 @@ class AppPixivAPI(BasePixivAPI):
         params: dict[str, Any] = {
             "filter": filter,
         }
-        if max_novel_id:
+        if max_novel_id is not None:
             params["max_novel_id"] = max_novel_id
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self.parse_result(r)
@@ -846,7 +895,7 @@ class AppPixivAPI(BasePixivAPI):
     def novel_follow(
         self,
         restrict: _RESTRICT = "public",
-        offset: int | None = None,
+        offset: int | str | None = None,
         req_auth: bool = True,
     ) -> ParsedJson:
         url = f"{self.hosts}/v1/novel/follow"
@@ -870,25 +919,35 @@ class AppPixivAPI(BasePixivAPI):
         }
 
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
+        self._check_status(r)
+        text = r.text
+        # Pixiv can send a JSON error in place of the reader HTML, even on HTTP 200.
+        if text.lstrip().startswith("{"):
+            self.parse_result(r)
+            raise PixivError("Expected novel HTML.", r.headers, text, r.status_code)
         if raw:
-            return r.text
+            return text
 
-        # extract JSON content
-        match = re.search(r"novel:\s({.+}),\s+isOwnWork", r.text)
-        if not match or len(match.groups()) < 1:
-            msg = f"Extract novel content error: {r.text}"
-            raise PixivError(msg, header=r.headers, body=r.text)
-
-        json_str = match.groups()[0].encode()
-        json_data = self.parse_json(json_str)
-        return self._load_model(json_data, models.WebviewNovel)
+        # Only locate the start. The reader's JS delimiters can also occur in prose.
+        match = re.search(r"\bnovel:\s*(?=\{)", text)
+        if not match:
+            raise PixivError("Missing novel content.", r.headers, r.text, r.status_code)
+        try:
+            json_data, _ = json.JSONDecoder(object_hook=JsonDict).raw_decode(
+                text, match.end()
+            )
+        except (ValueError, RecursionError) as e:
+            raise PixivError(
+                "Invalid novel JSON.", r.headers, r.text, r.status_code
+            ) from e
+        return self._load_model(json_data, models.WebviewNovel, r)
 
     # 小说正文 (deprecated)
     def novel_text(
         self, novel_id: int | str, req_auth: bool = True
     ) -> models.WebviewNovel:
         # /v1/novel/text no longer exist
-        json_obj = self.webview_novel(novel_id=novel_id, raw=False)
+        json_obj = self.webview_novel(novel_id=novel_id, raw=False, req_auth=req_auth)
         assert isinstance(json_obj, models.WebviewNovel)
         json_obj.novel_text = json_obj.text  # type: ignore[attr-defined]
         return json_obj
@@ -907,7 +966,7 @@ class AppPixivAPI(BasePixivAPI):
             "content_type": content_type,
             "filter": filter,
         }
-        if max_illust_id:
+        if max_illust_id is not None:
             params["max_illust_id"] = max_illust_id
         r = self.no_auth_requests_call("GET", url, params=params, req_auth=req_auth)
         return self.parse_result(r)

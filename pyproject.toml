@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "pixivink"
-version = "3.13.0"
+version = "3.14.0"
 description = "Unofficial Python client for the Pixiv App API to search illustrations, browse novels and download images."
 authors = ["upbit <rmusique@gmail.com>"]
 maintainers = ["eezd"]

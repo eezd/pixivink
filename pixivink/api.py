@@ -3,12 +3,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
-from datetime import datetime
+import tempfile
+from datetime import datetime, timezone
+from itertools import chain
+from pathlib import Path
 from typing import IO, Any, cast
+from urllib.parse import urlsplit
 
 import cloudscraper  # type: ignore[unused-ignore]
+from requests.exceptions import RequestException
 from requests.structures import CaseInsensitiveDict
+from urllib3.exceptions import HTTPError as StreamError
 
 from .utils import JsonDict, ParamDict, ParsedJson, PixivError, Response
 
@@ -102,9 +107,63 @@ class BasePixivAPI:
                 return cast(Response, response)
             msg = f"Unknown method: {method}"
             raise PixivError(msg)
+        except PixivError:
+            raise
         except Exception as e:
-            msg = f"requests {method} {url} error: {e}"
-            raise PixivError(msg) from e
+            # A response hook may already have closed the body. Never read it here.
+            failed = e.response if isinstance(e, RequestException) else None
+            msg = f"{method} request failed ({type(e).__name__})."
+            if failed is None:
+                raise PixivError(msg) from e
+            if failed.raw is not None:
+                failed.close()
+            if failed.status_code == 429:
+                msg = "Rate Limit"
+            raise PixivError(msg, failed.headers, status_code=failed.status_code) from e
+
+    @staticmethod
+    def _is_rate_limit(data: ParsedJson) -> bool:
+        error = data.get("error") if isinstance(data, dict) else None
+        return isinstance(error, dict) and error.get("message") == "Rate Limit"
+
+    @classmethod
+    def _check_status(cls, response: Response, *, stream: bool = False) -> None:
+        status = response.status_code
+        if status == 200 or (not stream and 200 <= status < 300):
+            return
+        body = None if stream else response.text
+        limited = status == 429
+        if body and status in (400, 401):
+            try:
+                limited = cls._is_rate_limit(json.loads(body))
+            except (ValueError, RecursionError):
+                pass  # Preserve the HTTP error even for non-JSON responses.
+        message = "Rate Limit" if limited else f"Unexpected HTTP status {status}."
+        raise PixivError(message, response.headers, body, status)
+
+    def _json_response(self, response: Response) -> ParsedJson:
+        self._check_status(response)
+        text = response.text
+        try:
+            data = self.parse_json(text)
+        except (ValueError, RecursionError) as e:
+            raise PixivError(
+                "Invalid JSON response.", response.headers, text, response.status_code
+            ) from e
+        if isinstance(data, dict) and data.get("error"):
+            raise PixivError(
+                "Rate Limit"
+                if self._is_rate_limit(data)
+                else "Pixiv returned an API error.",
+                response.headers,
+                text,
+                response.status_code,
+            )
+        if not isinstance(data, (dict, list)):
+            raise PixivError(
+                "Invalid API response.", response.headers, text, response.status_code
+            )
+        return data
 
     def set_auth(self, access_token: str, refresh_token: str | None = None) -> None:
         self.access_token = access_token
@@ -125,11 +184,11 @@ class BasePixivAPI:
         headers: ParamDict = None,
     ) -> ParsedJson:
         """Authenticate with Pixiv and store the returned tokens on this client."""
-        local_time = datetime.now().strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        client_time = datetime.now(timezone.utc).isoformat(timespec="seconds")
         headers_ = CaseInsensitiveDict(headers or {})
-        headers_["x-client-time"] = local_time
+        headers_["x-client-time"] = client_time
         headers_["x-client-hash"] = hashlib.md5(
-            (local_time + self.hash_secret).encode("utf-8")
+            (client_time + self.hash_secret).encode("utf-8")
         ).hexdigest()
         # Allow mock UA due to #171: https://github.com/upbit/pixivpy/issues/171
         if "user-agent" not in headers_:
@@ -163,66 +222,146 @@ class BasePixivAPI:
             raise PixivError(msg)
 
         r = self.requests_call("POST", url, headers=headers_, data=data)
-        if r.status_code not in {200, 301, 302}:
-            if data["grant_type"] == "password":
-                msg = f"[ERROR] auth() failed! check username and password.\nHTTP {r.status_code}: {r.text}"
-                raise PixivError(
-                    msg,
-                    header=r.headers,
-                    body=r.text,
-                )
-            msg = f"[ERROR] auth() failed! check refresh_token.\nHTTP {r.status_code}: {r.text}"
+        token = self._json_response(r)
+        try:
+            payload = token["response"]
+            user_id = payload["user"]["id"]
+            access = payload["access_token"]
+            refresh = payload["refresh_token"]
+            if not (
+                isinstance(user_id, (str, int))
+                and str(user_id).isdigit()
+                and int(user_id) > 0
+                and isinstance(access, str)
+                and access.strip()
+                and isinstance(refresh, str)
+                and refresh.strip()
+            ):
+                raise ValueError("Invalid authentication fields.")
+        except (KeyError, TypeError, ValueError) as e:
             raise PixivError(
-                msg,
-                header=r.headers,
-                body=r.text,
+                "Invalid authentication response.", r.headers, r.text, r.status_code
+            ) from e
+
+        self.user_id = user_id
+        self.set_auth(access, refresh)
+        return token
+
+    @staticmethod
+    def _copy_download(response: Response, output: IO[bytes]) -> None:
+        media = (
+            response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        )
+        if (
+            media.startswith("text/")
+            or media in ("application/json", "application/xml")
+            or media.endswith("+json")
+            or media == "application/xhtml+xml"
+        ):
+            raise PixivError(
+                "Unexpected download content.",
+                response.headers,
+                status_code=response.status_code,
             )
 
-        token = None
+        size = 0
         try:
-            # get access_token
-            token = self.parse_json(r.text)
-            self.user_id = token.response.user.id
-            self.access_token = token.response.access_token
-            self.refresh_token = token.response.refresh_token
-        except json.JSONDecodeError:
-            msg = f"Get access_token error! Response: {token}"
+            # The server can split even the HTML signature across HTTP chunks.
+            chunks = iter(response.iter_content(chunk_size=64 * 1024))
+            first = b""
+            for chunk in chunks:
+                first += chunk
+                signature = first[:128].lstrip()
+                if signature.startswith(b"\xef\xbb\xbf"):
+                    signature = signature[3:].lstrip()
+                if signature.lower().startswith(
+                    (b"<!doctype html", b"<html", b"{", b"[")
+                ):
+                    raise PixivError(
+                        "Unexpected download content.",
+                        response.headers,
+                        status_code=response.status_code,
+                    )
+                if len(first) >= 128:
+                    break
+            for chunk in chain((first,), chunks):
+                if not chunk:
+                    continue
+                if output.write(chunk) != len(chunk):
+                    raise OSError("Incomplete write to download destination.")
+                size += len(chunk)
+        except (OSError, ValueError, StreamError) as e:
             raise PixivError(
-                msg,
-                header=r.headers,
-                body=r.text,
-            ) from None
+                "Download interrupted.",
+                response.headers,
+                status_code=response.status_code,
+            ) from e
 
-        # return auth/token response
-        return token
+        # Content-Length counts encoded bytes, whereas iter_content yields decoded bytes.
+        expected = response.headers.get("Content-Length")
+        encoding = response.headers.get("Content-Encoding", "identity").lower()
+        if not size or (
+            expected is not None
+            and encoding == "identity"
+            and str(size) != expected.strip().lstrip("0")
+        ):
+            raise PixivError(
+                "Incomplete download.",
+                response.headers,
+                status_code=response.status_code,
+            )
 
     def download(
         self,
         url: str,
         prefix: str = "",
-        path: str = os.path.curdir,
+        path: str | os.PathLike[str] = os.path.curdir,
         name: str | None = None,
         replace: bool = False,
-        fname: str | IO[bytes] | None = None,
+        fname: str | os.PathLike[str] | IO[bytes] | None = None,
         referer: str = "https://app-api.pixiv.net/",
     ) -> bool:
         """Save an image to a path or binary stream. Return False for a skipped file."""
-        if fname is not None and hasattr(fname, "write"):
-            # A file-like object has been provided.
-            file = fname
-        else:
-            # Determine file path by parameters.
-            name = prefix + str(name or fname or os.path.basename(url))
-            file = os.path.join(path, name)
-            if os.path.exists(file) and not replace:
+        target = None
+        if fname is None or isinstance(fname, (str, os.PathLike)):
+            filename = name or fname or os.path.basename(urlsplit(url).path)
+            if not filename or filename in (".", ".."):
+                raise PixivError("Missing download filename.")
+            target = Path(path) / (prefix + os.fspath(filename))
+            if not replace and target.exists():
                 return False
 
         with self.requests_call(
             "GET", url, headers={"Referer": referer}, stream=True
         ) as response:
-            if isinstance(file, str):
-                with open(file, "wb") as out_file:
-                    shutil.copyfileobj(response.raw, out_file)
-            else:
-                shutil.copyfileobj(response.raw, file)
+            self._check_status(response, stream=True)
+            if target is None:
+                self._copy_download(response, cast(IO[bytes], fname))
+                return True
+
+            # Publish only complete files. A concurrent download may finish first.
+            pending = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=target.parent, delete=False
+                ) as temp:
+                    pending = Path(temp.name)
+                    self._copy_download(response, temp)
+                if replace:
+                    pending.replace(target)
+                    pending = None
+                else:
+                    try:
+                        os.link(pending, target)
+                    except FileExistsError:
+                        return False
+            except OSError as e:
+                raise PixivError(
+                    "Cannot save download.",
+                    response.headers,
+                    status_code=response.status_code,
+                ) from e
+            finally:
+                if pending is not None:
+                    pending.unlink(missing_ok=True)
         return True

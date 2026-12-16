@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from ipaddress import IPv4Address
 from typing import Any
 
 import requests
@@ -43,19 +44,20 @@ class ByPassSniApi(AppPixivAPI):
                 response = requests.get(
                     url, headers=headers, params=params, timeout=timeout
                 )
-            except (requests.exceptions.JSONDecodeError, KeyError):
-                logger.debug(
-                    f"Unable to get according hostname info from '{url}', skipping...",
-                    exc_info=True,
-                )
-            except requests.ConnectionError:
-                logger.debug(
-                    f"Unable to establish connection to '{url}', skipping...",
-                    exc_info=True,
-                )
-            else:
-                domain_data = response.json()["Answer"][0]["data"]
-                self.hosts = f"https://{domain_data}"
-                return self.hosts
+                response.raise_for_status()
+                answers = response.json()["Answer"]
+                for answer in answers:
+                    if answer.get("type", 1) == 1:
+                        address = IPv4Address(answer["data"])
+                        self.hosts = f"https://{address}"
+                        return self.hosts
+            except (
+                requests.RequestException,
+                KeyError,
+                ValueError,
+                TypeError,
+                AttributeError,
+            ):
+                logger.debug("Unable to resolve hostname via %s", url, exc_info=True)
 
         return False
