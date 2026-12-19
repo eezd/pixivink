@@ -1,11 +1,12 @@
 [tool.poetry]
 name = "pixivink"
-version = "3.14.0"
+version = "3.15.0"
 description = "Unofficial Python client for the Pixiv App API to search illustrations, browse novels and download images."
 authors = ["upbit <rmusique@gmail.com>"]
 maintainers = ["eezd"]
 license = "Unlicense"
 readme = "README.md"
+include = [{ path = "docs/api.md", format = "sdist" }]
 keywords = ["pixivink", "pixiv", "illustration", "manga", "novel"]
 classifiers = [
   "Operating System :: OS Independent",

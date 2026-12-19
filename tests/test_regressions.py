@@ -12,6 +12,7 @@ import pytest
 import requests
 
 from pixivink import AppPixivAPI, ByPassSniApi, PixivError
+from pixivink.models import NovelNavigationInfo
 from tests.utils import ResponseFixture, load_json_from_file
 
 
@@ -94,10 +95,36 @@ def test_nullable_background(api, user):
             ),
         )
     )
-    detail = api.user_detail(7)
+    detail = api.user_detail(7, version=1)
     assert detail.profile.background_image_url is None
     assert detail.user.id == 7
     assert api.requests.get.call_args.args[0].endswith("/v1/user/detail")
+    assert detail.profile.total_illust_bookmarks_public == 0
+
+    del (
+        workspace["workspace_image_url"],
+        profile["total_illust_bookmarks_public"],
+        profile["pawoo_url"],
+    )
+    profile.update(
+        dict.fromkeys(
+            "gender birth birth_day birth_year region address_id country_code job job_id twitter_account".split()
+        )
+    )
+    api.requests.get.return_value = response(
+        dict(
+            user=user,
+            profile=profile,
+            workspace=workspace,
+            profile_publicity=dict.fromkeys(
+                "gender region birth_day birth_year job".split()
+            ),
+        )
+    )
+    detail = api.user_detail(7)
+    assert api.requests.get.call_args.args[0].endswith("/v2/user/detail")
+    assert detail.profile.total_illust_bookmarks_public is None
+    assert detail.profile.birth_year is detail.profile_publicity.gender is None
 
 
 def test_user_pages(api, user):
@@ -124,7 +151,7 @@ def test_novel_detail_and_lists(api, user):
         is_original=True,
         image_urls=dict(square_medium="", medium="", large=""),
         create_date="",
-        tags=[],
+        tags=[dict(name="tag", added_by_uploaded_user=False)],
         page_count=1,
         text_length=10,
         user=user,
@@ -142,6 +169,7 @@ def test_novel_detail_and_lists(api, user):
     api.requests.get.return_value = response(dict(novel=novel))
     work = api.novel_detail(42)
     assert work.id == 42 and work.user.id == 7
+    assert work.tags[0].translated_name is None
     assert api.requests.get.call_args.args[0].endswith("/v2/novel/detail")
     api.requests.get.return_value = response(
         dict(user=user, novels=[novel], next_url=None)
@@ -160,6 +188,19 @@ def test_missing_follow_state_in_bookmarks(api):
     api.requests.get.return_value = response({"illusts": works, "next_url": None})
     page = api.user_bookmarks_illust(1)
     assert [work.user.is_followed for work in page.illusts] == [None, False]
+
+
+def test_sparse_illustration_and_comments(api):
+    work = load_json_from_file("illust_ranking.json")["illusts"][0]
+    work.pop("series", None)
+    work["tags"] = [{"name": "tag"}]
+    api.requests.get.return_value = response({"illusts": [work]})
+    item = api.user_bookmarks_illust(1).illusts[0]
+    assert item.series is None and item.tags[0].translated_name is None
+    api.requests.get.return_value = response(
+        dict(comments=[dict(id=1, date="", comment="")], comment_access_control=0)
+    )
+    assert api.novel_comments(1).comments[0].user is None
 
 
 def test_zero_bookmark_cursor(api):
@@ -249,7 +290,6 @@ def test_explicit_false(api, method, flag, args):
         ("webview_novel", (1,)),
         ("novel_text", (1,)),
         ("illust_new", ()),
-        ("showcase_article", (1,)),
     ],
 )
 def test_rate_limit_before_parsing(api, method, args):
@@ -371,7 +411,7 @@ def test_comment_pagination_and_empty_last_page(api):
     assert api.parse_qs(last.next_url) is None
 
 
-@pytest.mark.parametrize("status", [200, 400, 401])
+@pytest.mark.parametrize("status", [200, 400, 401, 403, 503])
 @pytest.mark.parametrize("method", ["auth", "illust_ranking", "webview_novel", "raw"])
 def test_json_rate_limit(api, status, method):
     limited = ResponseFixture(status, text_data='{"error":{"message":"Rate Limit"}}')
@@ -521,6 +561,13 @@ def test_dates_preserve_the_requested_calendar_day(api):
     assert api.requests.get.call_args.kwargs["params"]["date"] == "0999-02-03"
 
 
+def test_viewable_novel_navigation_without_message():
+    entry = NovelNavigationInfo.model_validate(
+        dict(id=7, title="Title", viewable=True, content_order="1", cover_url="")
+    )
+    assert entry.viewable_message is None
+
+
 @pytest.mark.parametrize("method", ["webview_novel", "novel_text"])
 def test_novel_reader_preserves_script_like_text(api, method):
     text = 'First line\n}, isOwnWork: false, "novel": {}\n最終行'
@@ -546,10 +593,15 @@ def test_novel_reader_preserves_script_like_text(api, method):
         aiType=0,
         isOriginal=True,
     )
+    if method == "novel_text":
+        for key in ("seriesId", "seriesTitle", "seriesIsWatched", "seriesNavigation"):
+            del novel[key]
     html = "reader({novel: " + json.dumps(novel, indent=2) + ", isOwnWork: false})"
     api.requests.get.return_value = ResponseFixture(200, text_data=html)
     work = getattr(api, method)(42)
     assert work.text == text and work.user_id == "1"
+    assert work.series_id is work.series_title is work.series_is_watched is None
+    assert work.series_navigation is None
     if method == "novel_text":
         assert work.novel_text == text
     call = api.requests.get.call_args
@@ -629,7 +681,7 @@ def test_novel_reader_preserves_script_like_text(api, method):
             {"user_id": 7, "offset": 0},
             "user_previews",
         ),
-        ("user_list", "v2/user/list", {"user_id": 7, "offset": 0}, "user_previews"),
+        ("user_list", "v2/user/list", {"user_id": 7, "offset": 0}, "users"),
         ("ugoira_metadata", "v1/ugoira/metadata", {"illust_id": 7}, "ugoira_metadata"),
         (
             "novel_series",
@@ -660,24 +712,7 @@ def test_read_requests(api, method, path, params, field):
     assert params.items() <= call.kwargs["params"].items()
 
 
-def test_public_showcase_missing_article(api):
-    api.requests.get.return_value = ResponseFixture(
-        404, text_data=json.dumps({"error": True, "body": []})
-    )
-    with pytest.raises(PixivError) as caught:
-        api.showcase_article(1789)
-    assert caught.value.status_code == 404
-    api.requests.get.assert_called_once()
-    assert "Authorization" not in api.requests.get.call_args.kwargs["headers"]
-
-
-def test_public_showcase_and_recommendations(api):
-    api.requests.get.return_value = response({"error": False, "body": {"id": 7}})
-    assert api.showcase_article(7).body.id == 7
-    call = api.requests.get.call_args
-    assert call.args[0] == "https://www.pixiv.net/ajax/showcase/article"
-    assert call.kwargs["params"] == {"article_id": 7}
-    assert "Authorization" not in call.kwargs["headers"]
+def test_public_illust_recommendations(api):
     api.requests.get.return_value = response({"illusts": []})
     assert (
         api.illust_recommended(req_auth=False, bookmark_illust_ids=[2, 3]).illusts == []
@@ -722,3 +757,28 @@ def test_write_success(api, method, path, params):
     if "setting" in expected:
         expected = {"show_ai": "false"}
     assert call.kwargs["data"] == expected
+    api.requests.post.return_value = ResponseFixture(204)
+    assert getattr(api, method)(**params) is None
+
+
+def test_sparse_user_detail(api, user):
+    profile = dict(
+        total_follow_users=0,
+        total_mypixiv_users=0,
+        total_illusts=0,
+        total_manga=0,
+        total_novels=0,
+        total_illust_series=0,
+        total_novel_series=0,
+        is_premium=False,
+        is_using_custom_profile_image=False,
+    )
+    data = dict(user=user, profile=profile, workspace={}, profile_publicity={})
+    api.requests.get.return_value = response(data)
+    detail = api.user_detail(7)
+    assert detail.profile.birth_year is detail.profile.twitter_account is None
+    assert detail.workspace.pc is detail.profile_publicity.gender is None
+    del profile["total_novels"]
+    api.requests.get.return_value = response(data)
+    with pytest.raises(PixivError, match="Invalid UserInfoDetailed"):
+        api.user_detail(7)

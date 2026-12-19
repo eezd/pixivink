@@ -61,6 +61,7 @@ class TestBasePixivAPI:
 
         scraper_mock.return_value.post.assert_called_once_with(
             pixiv_url_common,
+            allow_redirects=False,
             headers={},
             params=None,
             stream=False,
@@ -87,6 +88,7 @@ class TestBasePixivAPI:
 
         scraper_mock.return_value.delete.assert_called_once_with(
             pixiv_url_common,
+            allow_redirects=False,
             headers={},
             params=None,
             stream=False,
@@ -391,12 +393,27 @@ def test_replace_error_cleans_pending(tmp_path):
     assert list(tmp_path.iterdir()) == [target]
 
 
+def test_download_path_check_error(tmp_path):
+    with patch("cloudscraper.create_scraper") as scraper:
+        client = BasePixivAPI()
+        with patch.object(Path, "exists", side_effect=PermissionError("private")):
+            with pytest.raises(PixivError) as caught:
+                client.download("url", fname=tmp_path / "image.jpg")
+        scraper.return_value.get.assert_not_called()
+    assert isinstance(caught.value.__cause__, PermissionError)
+    assert caught.value.status_code is None
+    assert "private" not in str(caught.value)
+
+
+@pytest.mark.parametrize("with_length", [True, False])
 @pytest.mark.parametrize("truncated", [False, True])
-def test_compressed_download(tmp_path, truncated):
+def test_compressed_download(tmp_path, truncated, with_length):
     content = b"\xff\xd8" + b"pixels" * 1024
     compressed = gzip.compress(content)
     result = image_response(compressed)
     result.headers["Content-Encoding"] = "gzip"
+    if not with_length:
+        del result.headers["Content-Length"]
     result.raw = HTTPResponse(
         body=BytesIO(compressed[:-5] if truncated else compressed),
         headers=result.headers,
@@ -411,6 +428,7 @@ def test_compressed_download(tmp_path, truncated):
             with pytest.raises(PixivError):
                 client.download("url", fname=target, replace=True)
             assert target.read_bytes() == b"old"
+            assert list(tmp_path.iterdir()) == [target]
         else:
             assert client.download("url", fname=target, replace=True)
             assert target.read_bytes() == content

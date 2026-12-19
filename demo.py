@@ -57,7 +57,7 @@ def appapi_recommend(aapi: AppPixivAPI) -> None:
     _preview_illust(json_result.illusts)
 
     # get next page
-    next_qs = aapi.parse_qs(json_result.next_url)
+    next_qs = aapi.parse_qs(json_result.next_url, previous={"illust_id": 59580629})
     if next_qs is not None:
         json_result = aapi.illust_related(**next_qs)
         # print(json_result)
@@ -75,7 +75,7 @@ def appapi_users(aapi: AppPixivAPI) -> None:
     _preview_illust(json_result.illusts)
 
     # get next page
-    next_qs = aapi.parse_qs(json_result.next_url)
+    next_qs = aapi.parse_qs(json_result.next_url, previous={"user_id": 275527})
     if next_qs is not None:
         json_result = aapi.user_illusts(**next_qs)
         # print(json_result)
@@ -94,7 +94,7 @@ def appapi_users(aapi: AppPixivAPI) -> None:
     for user_preview in json_result.user_previews[:1]:
         print(f">>> {user_preview.user.name}(@{user_preview.user.account})")
 
-    next_qs = aapi.parse_qs(json_result.next_url)
+    next_qs = aapi.parse_qs(json_result.next_url, previous={"user_id": 7314824})
     if next_qs is not None:
         json_result = aapi.user_following(**next_qs)
         # print(json_result)
@@ -136,7 +136,7 @@ def appapi_search(aapi: AppPixivAPI) -> None:
         _preview_illust(json_result.illusts)
 
     # novel
-    json_result = aapi.search_novel("FGO", search_target="keyword")
+    json_result = aapi.search_novel("FGO", search_target="keyword", lang="zh-cn")
     print(json_result)
     for novel in json_result.novels[:1]:
         print(f">>> {novel.title}, cover: {novel.image_urls.large}")
@@ -150,10 +150,9 @@ def appapi_search(aapi: AppPixivAPI) -> None:
             print(f">>> {novel.title}, cover: {novel.image_urls.large}")
 
     json_result = aapi.search_illust(
-        "AI生成", search_target="exact_match_for_tags", search_ai_type=0
+        "AI生成", search_target="exact_match_for_tags", search_ai_type=1
     )
-    # 关闭AI搜索选项后,将过滤掉所有illust_ai_type=2的插画,而illust_ai_type=1 or 0 的插画将被保留
-    # 但是,加入了"AI生成"的tag却没有在作品提交时打开“AI生成”的开关的作品不会被筛选出结果列表
+    # Pixiv filters the AI flag, independently of the tags supplied by the author.
     for illust in json_result.illusts[:1]:
         print(illust)
 
@@ -171,7 +170,7 @@ def appapi_user_search(aapi: AppPixivAPI) -> None:
         _preview_illust(user.illusts)
 
     # get next page
-    next_qs = aapi.parse_qs(json_result.next_url)
+    next_qs = aapi.parse_qs(json_result.next_url, previous={"word": name})
     if next_qs is not None:
         json_result = aapi.search_user(**next_qs)
         # print(json_result)
@@ -185,7 +184,7 @@ def appapi_ranking(aapi: AppPixivAPI) -> None:
     _preview_illust(json_result.illusts)
 
     # get next page
-    next_qs = aapi.parse_qs(json_result.next_url)
+    next_qs = aapi.parse_qs(json_result.next_url, previous={"mode": "day_male"})
     if next_qs is not None:
         json_result = aapi.illust_ranking(**next_qs)
         # print(json_result)
@@ -242,7 +241,7 @@ def appapi_novel(aapi: AppPixivAPI) -> None:
     _preview_novel(json_result.novels)
 
     # get next page
-    next_qs = aapi.parse_qs(json_result.next_url)
+    next_qs = aapi.parse_qs(json_result.next_url, previous={"user_id": 59216290})
     if next_qs is not None:
         json_result = aapi.user_novels(**next_qs)
         _preview_novel(json_result.novels)
@@ -253,7 +252,7 @@ def appapi_novel(aapi: AppPixivAPI) -> None:
     print(f">>> {detail.title}, total_character_count: {detail.total_character_count}")
 
     # get next page
-    next_qs = aapi.parse_qs(json_result.next_url)
+    next_qs = aapi.parse_qs(json_result.next_url, previous={"series_id": 1206600})
     if next_qs is not None:
         json_result = aapi.novel_series(**next_qs)
         detail = json_result.novel_series_detail
@@ -277,8 +276,8 @@ def appapi_novel(aapi: AppPixivAPI) -> None:
     _preview_novel(json_result.novels)
 
     # List the comments of the novel
-    json_result = aapi.novel_comments(16509454, include_total_comments=True)
-    print(f"Total comments = {json_result.total_comments}")
+    json_result = aapi.novel_comments(novel_id)
+    print(f"Total comments = {novel.total_comments}")
     for comment in json_result.comments:
         author = comment.user.name if comment.user else "[unknown]"
         parent = comment.parent_comment

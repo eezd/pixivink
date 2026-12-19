@@ -1,6 +1,6 @@
 """PixivInk response models for Pydantic 1.x and 2.x."""
 
-from typing import Any, List, Optional, TypeVar, Union
+from typing import Any, Dict, List, Optional, TypeVar, Union
 
 import pydantic
 from typing_extensions import Self
@@ -132,55 +132,55 @@ class CommentUser(BasePixivpyModel):
 
 
 class Profile(BasePixivpyModel):
-    webpage: Optional[str]
-    gender: str
-    birth: str
-    birth_day: str
-    birth_year: int
-    region: str
-    address_id: int
-    country_code: str
-    job: str
-    job_id: int
+    webpage: Optional[str] = None
+    gender: Optional[str] = None
+    birth: Optional[str] = None
+    birth_day: Optional[str] = None
+    birth_year: Optional[int] = None
+    region: Optional[str] = None
+    address_id: Optional[int] = None
+    country_code: Optional[str] = None
+    job: Optional[str] = None
+    job_id: Optional[int] = None
     total_follow_users: int
     total_mypixiv_users: int
     total_illusts: int
     total_manga: int
     total_novels: int
-    total_illust_bookmarks_public: int
+    total_illust_bookmarks_public: Optional[int] = None
     total_illust_series: int
     total_novel_series: int
     background_image_url: Optional[str] = None
-    twitter_account: str
-    twitter_url: Optional[str]
-    pawoo_url: Optional[str]
+    twitter_account: Optional[str] = None
+    twitter_url: Optional[str] = None
+    pawoo_url: Optional[str] = None
     is_premium: bool
     is_using_custom_profile_image: bool
 
 
 class ProfilePublicity(BasePixivpyModel):
-    gender: str
-    region: str
-    birth_day: str
-    birth_year: str
-    job: str
-    pawoo: bool
+    gender: Optional[str] = None
+    region: Optional[str] = None
+    birth_day: Optional[str] = None
+    birth_year: Optional[str] = None
+    job: Optional[str] = None
+    pawoo: Optional[bool] = None
 
 
 class Workspace(BasePixivpyModel):
-    pc: str
-    monitor: str
-    tool: str
-    scanner: str
-    tablet: str
-    mouse: str
-    printer: str
-    desktop: str
-    music: str
-    desk: str
-    chair: str
-    comment: str
-    workspace_image_url: Optional[str]
+    pc: Optional[str] = None
+    monitor: Optional[str] = None
+    tool: Optional[str] = None
+    scanner: Optional[str] = None
+    tablet: Optional[str] = None
+    mouse: Optional[str] = None
+    printer: Optional[str] = None
+    desktop: Optional[str] = None
+    music: Optional[str] = None
+    desk: Optional[str] = None
+    chair: Optional[str] = None
+    comment: Optional[str] = None
+    workspace_image_url: Optional[str] = None
 
 
 class UserInfoDetailed(BasePixivpyModel):
@@ -198,13 +198,13 @@ class ImageUrls(BasePixivpyModel):
 
 class NovelTag(BasePixivpyModel):
     name: str
-    translated_name: Optional[str]
+    translated_name: Optional[str] = None
     added_by_uploaded_user: bool
 
 
 class IllustrationTag(BasePixivpyModel):
     name: str
-    translated_name: Optional[str]
+    translated_name: Optional[str] = None
 
 
 class Series(BasePixivpyModel):
@@ -242,14 +242,15 @@ class Comment(BasePixivpyModel):
     id: int
     comment: str
     date: str
-    user: Optional[CommentUser]
-    parent_comment: Union["Comment", EmptyObject]
+    user: Optional[CommentUser] = None
+    parent_comment: Union["Comment", EmptyObject, None] = None
+    has_replies: Optional[bool] = None
 
 
 class NovelComments(BasePixivpyModel):
-    total_comments: int
+    total_comments: Optional[int] = None
     comments: List[Comment]
-    next_url: Optional[str]
+    next_url: Optional[str] = None
     comment_access_control: int
 
 
@@ -259,7 +260,7 @@ class NovelNavigationInfo(BasePixivpyModel):
     content_order: str
     title: str
     cover_url: str
-    viewable_message: Optional[str]
+    viewable_message: Optional[str] = None
 
 
 class NovelRating(BasePixivpyModel):
@@ -287,9 +288,9 @@ class WebviewNovel(BasePixivpyModel):
 
     id: str
     title: str
-    series_id: Optional[str]
-    series_title: Optional[str]
-    series_is_watched: Optional[bool]
+    series_id: Optional[str] = None
+    series_title: Optional[str] = None
+    series_is_watched: Optional[bool] = None
     user_id: str
     cover_url: str
     tags: List[str]
@@ -297,11 +298,11 @@ class WebviewNovel(BasePixivpyModel):
     cdate: str
     rating: NovelRating
     text: str
-    marker: Optional[str]
-    illusts: List[str]
-    images: List[str]
-    series_navigation: Union[NovelNavigationInfo, EmptyObject, None]
-    glossary_items: List[str]
+    marker: Optional[Union[str, Dict[str, Any]]] = None
+    illusts: Optional[Union[List[Any], Dict[str, Any]]] = Field(default_factory=list)
+    images: Optional[Union[List[Any], Dict[str, Any]]] = Field(default_factory=list)
+    series_navigation: Union[NovelNavigationInfo, EmptyObject, None] = None
+    glossary_items: List[Any]
     replaceable_item_ids: List[str]
     ai_type: int
     is_original: bool
@@ -309,18 +310,18 @@ class WebviewNovel(BasePixivpyModel):
 
 class UserBookmarksNovel(BasePixivpyModel):
     novels: List[NovelInfo]
-    next_url: Optional[str]
+    next_url: Optional[str] = None
 
 
 class UserNovels(BasePixivpyModel):
     user: UserInfo
     novels: List[NovelInfo]
-    next_url: Optional[str]
+    next_url: Optional[str] = None
 
 
 class SearchNovel(BasePixivpyModel):
     novels: List[NovelInfo]
-    next_url: Optional[str]
+    next_url: Optional[str] = None
     search_span_limit: int
     show_ai: Optional[bool] = None
 
@@ -349,7 +350,7 @@ class IllustrationInfo(BasePixivpyModel):
     height: int
     sanity_level: int
     x_restrict: int
-    series: Optional[Series]
+    series: Optional[Series] = None
     meta_single_page: MetaSinglePage
     meta_pages: List[MetaPage]
     total_view: int
@@ -365,14 +366,14 @@ class IllustrationInfo(BasePixivpyModel):
 
 class SearchIllustrations(BasePixivpyModel):
     illusts: List[IllustrationInfo]
-    next_url: Optional[str]
+    next_url: Optional[str] = None
     search_span_limit: int
     show_ai: Optional[bool] = None
 
 
 class UserBookmarksIllustrations(BasePixivpyModel):
     illusts: List[IllustrationInfo]
-    next_url: Optional[str]
+    next_url: Optional[str] = None
 
 
 class UserPreview(BasePixivpyModel):
@@ -384,10 +385,10 @@ class UserPreview(BasePixivpyModel):
 
 class UserFollowing(BasePixivpyModel):
     user_previews: List[UserPreview]
-    next_url: Optional[str]
+    next_url: Optional[str] = None
 
 
 class UserIllustrations(BasePixivpyModel):
     user: UserInfo
     illusts: List[IllustrationInfo]
-    next_url: Optional[str]
+    next_url: Optional[str] = None

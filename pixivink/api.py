@@ -1,20 +1,26 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
+import math
 import os
 import tempfile
+import time
+import zlib
 from datetime import datetime, timezone
 from itertools import chain
 from pathlib import Path
-from typing import IO, Any, cast
+from typing import IO, Any, Iterator, cast
 from urllib.parse import urlsplit
 
 import cloudscraper  # type: ignore[unused-ignore]
-from requests.exceptions import RequestException
+from requests.exceptions import ConnectionError as RequestsConnectionError
+from requests.exceptions import RequestException, SSLError, Timeout
 from requests.structures import CaseInsensitiveDict
 from urllib3.exceptions import HTTPError as StreamError
 
+from .policy import RequestClock, RequestPolicy
 from .utils import JsonDict, ParamDict, ParsedJson, PixivError, Response
 
 
@@ -26,8 +32,13 @@ class BasePixivAPI:
     client_secret = "lsACyCD94FhDUtGTXi3QzcFE2uU1hqtDaKeqrdwj"
     hash_secret = "28c1fdd170a5204386cb1313c7077b34f83e4aaf4aa829ce78c231e05b0bae2c"
 
-    def __init__(self, **requests_kwargs: Any) -> None:
+    def __init__(
+        self, *, policy: RequestPolicy | None = None, **requests_kwargs: Any
+    ) -> None:
         """Configure the HTTP session and default request options."""
+        self.policy = policy or RequestPolicy()
+        self._clock = RequestClock()
+        self._expires_at: float | None = None
         self.user_id: int | str = 0
         self.access_token: str | None = None
         self.refresh_token: str | None = None
@@ -68,8 +79,106 @@ class BasePixivAPI:
         params: ParamDict | None = None,
         data: ParamDict | None = None,
         stream: bool = False,
+        *,
+        files: ParamDict = None,
     ) -> Response:
         """Send an HTTP request to Pixiv."""
+        return self._request(method, url, headers, params, data, stream, files)
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        headers: ParamDict | CaseInsensitiveDict[Any],
+        params: ParamDict,
+        data: ParamDict,
+        stream: bool,
+        files: ParamDict,
+        *,
+        refresh: bool = False,
+    ) -> Response:
+        retries = self.policy.max_retries if method == "GET" else 0
+        attempt = 0
+        unauthorized = False
+        refreshed = False
+        while True:
+            expires_at = self._expires_at if refresh else None
+            if unauthorized or not self._clock.wait(
+                self.policy.min_interval, expires_at
+            ):
+                # Both expiry and a 401 consume the same one-time refresh.
+                if refreshed:
+                    raise PixivError(
+                        "Access token expired before the request could be sent."
+                    )
+                self.auth()
+                refreshed = True
+                unauthorized = False
+                headers = CaseInsensitiveDict(headers or {})
+                headers["Authorization"] = f"Bearer {self.access_token}"
+                continue
+            try:
+                response = self._send(method, url, headers, params, data, stream, files)
+            except PixivError as exc:
+                cause = exc.__cause__
+                if (
+                    attempt >= retries
+                    or exc.status_code is not None
+                    or not isinstance(cause, (Timeout, RequestsConnectionError))
+                    or isinstance(cause, SSLError)
+                ):
+                    raise
+                delay = self.policy.retry_delay(attempt, None)
+            else:
+                if (
+                    refresh
+                    and not refreshed
+                    and method == "GET"
+                    and response.status_code == 401
+                ):
+                    try:
+                        self._check_status(response)
+                    except PixivError as exc:
+                        if exc.reason == "Rate Limit":
+                            raise
+                    response.close()
+                    # Replay once without resetting the transient retry budget.
+                    unauthorized = True
+                    continue
+                if attempt >= retries or response.status_code not in (
+                    429,
+                    500,
+                    502,
+                    503,
+                    504,
+                ):
+                    return response
+                if (
+                    not stream
+                    and response.status_code != 429
+                    and self._rate_limit_body(response.text)
+                ):
+                    return response
+                delay = self.policy.retry_delay(
+                    attempt, response.headers.get("Retry-After")
+                )
+                if delay is None:
+                    return response
+                response.close()
+            attempt += 1
+            if delay:
+                time.sleep(delay)
+
+    def _send(
+        self,
+        method: str,
+        url: str,
+        headers: ParamDict | CaseInsensitiveDict[Any],
+        params: ParamDict,
+        data: ParamDict,
+        stream: bool,
+        files: ParamDict,
+    ) -> Response:
         merged_headers = self.additional_headers.copy()
         if headers:
             # Use the headers in the parameter to override the
@@ -85,24 +194,21 @@ class BasePixivAPI:
                     **self.requests_kwargs,
                 )
                 return cast(Response, response)
-            if method == "POST":
-                response = self.requests.post(
+            if method in ("POST", "DELETE"):
+                # A 307/308 would replay the write inside Requests, outside our policy.
+                options = {**self.requests_kwargs, "allow_redirects": False}
+                if method == "POST" and files is not None:
+                    # Requests generates the multipart boundary together with the body.
+                    merged_headers.pop("Content-Type", None)
+                    options["files"] = files
+                send = self.requests.post if method == "POST" else self.requests.delete
+                response = send(
                     url,
                     params=params,
                     data=data,
                     headers=merged_headers,
                     stream=stream,
-                    **self.requests_kwargs,
-                )
-                return cast(Response, response)
-            if method == "DELETE":
-                response = self.requests.delete(
-                    url,
-                    params=params,
-                    data=data,
-                    headers=merged_headers,
-                    stream=stream,
-                    **self.requests_kwargs,
+                    **options,
                 )
                 return cast(Response, response)
             msg = f"Unknown method: {method}"
@@ -127,17 +233,19 @@ class BasePixivAPI:
         return isinstance(error, dict) and error.get("message") == "Rate Limit"
 
     @classmethod
+    def _rate_limit_body(cls, body: str) -> bool:
+        try:
+            return cls._is_rate_limit(json.loads(body))
+        except (ValueError, RecursionError):
+            return False  # Preserve the HTTP error for non-JSON responses.
+
+    @classmethod
     def _check_status(cls, response: Response, *, stream: bool = False) -> None:
         status = response.status_code
         if status == 200 or (not stream and 200 <= status < 300):
             return
         body = None if stream else response.text
-        limited = status == 429
-        if body and status in (400, 401):
-            try:
-                limited = cls._is_rate_limit(json.loads(body))
-            except (ValueError, RecursionError):
-                pass  # Preserve the HTTP error even for non-JSON responses.
+        limited = status == 429 or (body and cls._rate_limit_body(body))
         message = "Rate Limit" if limited else f"Unexpected HTTP status {status}."
         raise PixivError(message, response.headers, body, status)
 
@@ -165,9 +273,20 @@ class BasePixivAPI:
             )
         return data
 
-    def set_auth(self, access_token: str, refresh_token: str | None = None) -> None:
+    def set_auth(
+        self,
+        access_token: str,
+        refresh_token: str | None = None,
+        *,
+        expires_in: float | None = None,
+    ) -> None:
+        if expires_in is not None and (not math.isfinite(expires_in) or expires_in < 0):
+            raise ValueError("expires_in must be finite and non-negative.")
+        self._expires_at = None if expires_in is None else time.monotonic() + expires_in
         self.access_token = access_token
         self.refresh_token = refresh_token
+        # Only a validated login response associates the tokens with a user.
+        self.user_id = 0
 
     def login(self, username: str, password: str) -> Any:
         return self.auth(username=username, password=password)
@@ -243,9 +362,33 @@ class BasePixivAPI:
                 "Invalid authentication response.", r.headers, r.text, r.status_code
             ) from e
 
+        lifetime = payload.get("expires_in", token.get("expires_in"))
+        try:
+            seconds = float(lifetime)
+        except (TypeError, ValueError, OverflowError):
+            seconds = -1
+        self.set_auth(
+            access,
+            refresh,
+            expires_in=seconds if math.isfinite(seconds) and seconds >= 0 else None,
+        )
         self.user_id = user_id
-        self.set_auth(access, refresh)
         return token
+
+    @staticmethod
+    def _download_chunks(response: Response, encoding: str) -> Iterator[bytes]:
+        chunk_size = 64 * 1024
+        if encoding in ("gzip", "x-gzip") and not getattr(
+            response, "_content_consumed", False
+        ):
+            # urllib3 may yield all pixels before noticing a missing gzip trailer.
+            # Read the encoded stream so GzipFile checks EOF, CRC and decoded size.
+            response.raw.decode_content = False
+            with gzip.GzipFile(fileobj=response.raw, mode="rb") as body:
+                while chunk := body.read(chunk_size):
+                    yield chunk
+        else:
+            yield from response.iter_content(chunk_size=chunk_size)
 
     @staticmethod
     def _copy_download(response: Response, output: IO[bytes]) -> None:
@@ -265,9 +408,10 @@ class BasePixivAPI:
             )
 
         size = 0
+        encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
         try:
             # The server can split even the HTML signature across HTTP chunks.
-            chunks = iter(response.iter_content(chunk_size=64 * 1024))
+            chunks = BasePixivAPI._download_chunks(response, encoding)
             first = b""
             for chunk in chunks:
                 first += chunk
@@ -290,7 +434,7 @@ class BasePixivAPI:
                 if output.write(chunk) != len(chunk):
                     raise OSError("Incomplete write to download destination.")
                 size += len(chunk)
-        except (OSError, ValueError, StreamError) as e:
+        except (OSError, ValueError, EOFError, zlib.error, StreamError) as e:
             raise PixivError(
                 "Download interrupted.",
                 response.headers,
@@ -299,7 +443,6 @@ class BasePixivAPI:
 
         # Content-Length counts encoded bytes, whereas iter_content yields decoded bytes.
         expected = response.headers.get("Content-Length")
-        encoding = response.headers.get("Content-Encoding", "identity").lower()
         if not size or (
             expected is not None
             and encoding == "identity"
@@ -328,8 +471,11 @@ class BasePixivAPI:
             if not filename or filename in (".", ".."):
                 raise PixivError("Missing download filename.")
             target = Path(path) / (prefix + os.fspath(filename))
-            if not replace and target.exists():
-                return False
+            try:
+                if not replace and target.exists():
+                    return False
+            except OSError as e:
+                raise PixivError("Cannot check download destination.") from e
 
         with self.requests_call(
             "GET", url, headers={"Referer": referer}, stream=True

@@ -1,0 +1,85 @@
+name: Manual release (PixivInk 3.15.0)
+run-name: Backfill v3.15.0 from ${{ inputs.source_branch }}
+on:
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: Published Python package source (main only)
+        required: true
+        default: main
+        type: string
+      source_sha:
+        description: Optional full SHA; leave empty for branch HEAD
+        required: false
+        default: ''
+        type: string
+concurrency:
+  group: pixivink-delivery
+  cancel-in-progress: false
+jobs:
+  release:
+    if: gitea.ref == 'refs/heads/main'
+    runs-on: docker
+    timeout-minutes: 115
+    container:
+      image: node:24-bookworm
+    steps:
+      - uses: https://github.com/actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ gitea.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install release tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends python3 git ca-certificates
+      - name: Resolve source once
+        id: source
+        env:
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          CONTROL_REF: ${{ gitea.ref }}
+          CONTROL_SHA: ${{ gitea.sha }}
+          CI_RUN_ID: ${{ gitea.run_id }}
+          CI_RUN_ATTEMPT: ${{ gitea.run_attempt }}
+          GITEA_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          RELEASE_CONTEXT: ${{ runner.temp }}/pixivink-release-${{ gitea.run_id }}-${{ gitea.run_attempt }}.json
+        run: python3 scripts/resolve-release.py
+      - name: Verify PyPI originals against a fresh Git snapshot and publish on Gitea
+        env:
+          CONTROL_REF: ${{ gitea.ref }}
+          CONTROL_SHA: ${{ gitea.sha }}
+          RELEASE_CONTEXT: ${{ runner.temp }}/pixivink-release-${{ gitea.run_id }}-${{ gitea.run_attempt }}.json
+          GITEA_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          CI_RUN_ID: ${{ gitea.run_id }}
+          CI_RUN_ATTEMPT: ${{ gitea.run_attempt }}
+          CI_AUTH_DIR: ${{ runner.temp }}/pixivink-release-${{ gitea.run_id }}-${{ gitea.run_attempt }}
+        run: python3 scripts/release.py
+      - name: Remove this run's authentication files
+        if: ${{ always() }}
+        env:
+          CI_RUN_ID: ${{ gitea.run_id }}
+          CI_RUN_ATTEMPT: ${{ gitea.run_attempt }}
+          CI_AUTH_DIR: ${{ runner.temp }}/pixivink-release-${{ gitea.run_id }}-${{ gitea.run_attempt }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+
+          run_id = os.environ['CI_RUN_ID']
+          attempt = os.environ['CI_RUN_ATTEMPT']
+          if not (re.fullmatch(r'[1-9][0-9]*', run_id) and re.fullmatch(r'[1-9][0-9]*', attempt)):
+              raise RuntimeError('Invalid CI run identity for auth cleanup')
+          parent = Path(os.environ['RUNNER_TEMP']).resolve()
+          path = Path(os.environ['CI_AUTH_DIR'])
+          expected = parent / f'pixivink-release-{run_id}-{attempt}'
+          if not (path.is_absolute() and path.parent.resolve() == parent and path.resolve() == expected):
+              raise RuntimeError('Auth cleanup path is outside this run/attempt')
+          if path.is_symlink():
+              raise RuntimeError('Refusing symlink auth cleanup')
+          if path.exists():
+              shutil.rmtree(path)
+          expected.with_suffix('.json').unlink(missing_ok=True)
+          PY
