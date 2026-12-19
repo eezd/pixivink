@@ -11,6 +11,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from delivery import HISTORY, package_tag, sha256
+
 API_URL = "https://git.134333.xyz/api/v1"
 OWNER = "eezd"
 REPO = "pixivink"
@@ -131,7 +133,7 @@ def resolve():
     )
     require(
         inputs["source_branch"] == "main",
-        "Historical Python releases must come from main",
+        "Stable Python releases must come from main",
     )
     token = os.environ.get("GITEA_RELEASE_TOKEN")
     require(
@@ -152,20 +154,39 @@ def resolve():
     require(isinstance(head, str) and SHA.fullmatch(head), "Invalid source branch HEAD")
     sha = inputs["source_sha"] or head
     verify_ancestry(sha, head)
+    project = git("show", sha + ":pyproject.toml")
+    require(project.returncode == 0, "Cannot read pyproject.toml at frozen SHA")
+    tag = package_tag(project.stdout)
     commit = request(base + "/git/commits/" + sha, token)
     date = datetime.datetime.fromisoformat(
         commit["commit"]["committer"]["date"].replace("Z", "+00:00")
     )
     require(date.tzinfo is not None, "Source commit date requires timezone")
     version = date.astimezone(datetime.timezone.utc).strftime("%Y%m%d") + "-" + sha[:8]
+    tools = Path(__file__).resolve().parent / "candidate"
+    pins = dict(
+        line.split("==", 1)
+        for line in (tools / "current.txt").read_text().splitlines()
+        if line
+    )
     return {
+        "toolchain": {
+            "versions": {
+                name: pins[name]
+                for name in ("poetry-core", "build", "twine", "ruff", "mypy")
+            },
+            "sha256": {
+                name: sha256((tools / name).read_bytes())
+                for name in ("Dockerfile", "current.txt", "minimum.txt", "check.py")
+            },
+        },
         "schema": 1,
         "source_branch": inputs["source_branch"],
         "source_sha": sha,
         "source_branch_head": head,
         "release_inputs": inputs,
         "build_id": version,
-        "version": "v3.15.0",
+        "version": tag,
         "control_sha": control,
         "release_run_id": int(run_id),
         "release_run_attempt": int(attempt),
@@ -184,9 +205,10 @@ def main():
             ("source_sha", context["source_sha"]),
             ("version", context["version"]),
             ("request_id", context["release_request_id"]),
+            ("build_sdk", "false" if context["version"] in HISTORY else "true"),
         ):
             stream.write(key + "=" + value + "\n")
-    print(json.dumps(context, indent=2), flush=True)
+    print("PIXIVINK_SOURCE_V2 " + json.dumps(context, sort_keys=True), flush=True)
 
 
 if __name__ == "__main__":

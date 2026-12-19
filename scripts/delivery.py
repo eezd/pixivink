@@ -2,7 +2,10 @@
 
 from contextlib import contextmanager
 import tarfile
+import tomllib
 import zipfile
+from email.parser import BytesParser
+from pathlib import PurePosixPath
 import hashlib
 import json
 import os
@@ -20,16 +23,24 @@ GITEA_API = "https://git.134333.xyz/api/v1"
 GITEA_GIT = "https://git.134333.xyz/eezd/pixivink.git"
 GITHUB_GIT = "https://github.com/eezd/pixivink.git"
 REPO = "eezd/pixivink"
-TAG = "v3.15.0"
-TITLE = "PixivInk 3.15.0"
+TAG_PATTERN = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+MAX_BYTES = 8 * 1024 * 1024
 SHA = re.compile(r"[0-9a-f]{40}")
 BUILD = "build.json"
 COMPLETE = "release-complete.json"
 SUMS = "SHA256SUMS"
-# PyPI 发布时冻结的原件。仅补录这个版本，不根据当前 HEAD 猜测版本。
-ARTIFACTS = {
-    "pixivink-3.15.0-py3-none-any.whl": "6fc74a56ba5fd220d19a2326a1b90ad892f1e8d904488cba7a2398d0700badc1",
-    "pixivink-3.15.0.tar.gz": "561035a9374b1156dfc12c38aabe8969549d6a375ef41c410999946a081b96e5",
+# 这两版先在 PyPI 发布。固定对应的原始提交及发行件，不允许从后来的同版本提交重建。
+HISTORY = {
+    "v3.14.0": (
+        "726d5f8925cc53f679257e87cefe579fd8872eb5",
+        "4f0874852e3d6ebb64cda137001043f625edbf4d6bf0f50424448a5b4c25e354",
+        "311aa8b71541d2f0979dd8e11b7e455e5b3ede28d51c33c28c9c5a0f00954069",
+    ),
+    "v3.15.0": (
+        "89f81ee3bdc8719868ac90e34c2451fea211ce20",
+        "6fc74a56ba5fd220d19a2326a1b90ad892f1e8d904488cba7a2398d0700badc1",
+        "561035a9374b1156dfc12c38aabe8969549d6a375ef41c410999946a081b96e5",
+    ),
 }
 
 
@@ -205,8 +216,8 @@ class API:
         with self.open(
             url, phase, headers={"Accept": "application/octet-stream"}, download=True
         ) as response:
-            content = response.read(2**20 + 1)
-        require(len(content) <= 2**20, phase + "：超出 3.15.0 附件大小上限")
+            content = response.read(MAX_BYTES + 1)
+        require(len(content) <= MAX_BYTES, phase + "：超出附件大小上限")
         if path is not None:
             path.write_bytes(content)
         return sha256(content)
@@ -412,6 +423,13 @@ class Snapshot:
             changes.append(f"{ref}:{ref}")
         return changes
 
+    def version(self, sha):
+        require(
+            SHA.fullmatch(sha) and self.ancestor(sha, self.head),
+            "发布来源不在 main 历史中",
+        )
+        return package_tag(self.git("show", sha + ":pyproject.toml").stdout)
+
     def verify_source(self, sha, paths):
         require(
             SHA.fullmatch(sha) and self.ancestor(sha, self.head),
@@ -496,27 +514,86 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def verify_originals(directory, snapshot, sha):
-    # 只处理已知摘要的包，不解压到磁盘，也不执行来源树中的代码。
-    files = {}
-    modules = {}
-    for name, digest in ARTIFACTS.items():
+def package_tag(data):
+    project = tomllib.loads(data.decode())["tool"]["poetry"]
+    tag = "v" + project["version"]
+    require(
+        project["name"] == "pixivink" and TAG_PATTERN.fullmatch(tag),
+        "只接受 PixivInk 正式版本 x.y.z",
+    )
+    return tag
+
+
+def filenames(tag):
+    require(TAG_PATTERN.fullmatch(tag), "版本号无效")
+    base = "pixivink-" + tag[1:]
+    return base + "-py3-none-any.whl", base + ".tar.gz"
+
+
+def historical_manifest(tag):
+    sha, wheel, sdist = HISTORY[tag]
+    return {
+        "format": "pixivink-pypi-v1",
+        "version": tag,
+        "source_branch": "main",
+        "source_sha": sha,
+        "files": dict(zip(filenames(tag), (wheel, sdist))),
+    }
+
+
+def check_package(data, tag):
+    info = BytesParser().parsebytes(data, headersonly=True)
+    require(
+        info["Name"] == "pixivink" and info["Version"] == tag[1:],
+        "发行件名称或版本不符",
+    )
+
+
+def verify_originals(directory, snapshot, manifest):
+    tag, sha = manifest["version"], manifest["source_sha"]
+    require(snapshot.version(sha) == tag, "Git 版本号不匹配")
+    wheel, sdist = filenames(tag)
+    for name in (wheel, sdist):
         path = directory / name
-        require(sha256(path.read_bytes()) == digest, "PyPI 原件摘要不符：" + name)
-        if name.endswith(".whl"):
-            with zipfile.ZipFile(path) as wheel:
-                modules = {
-                    n: wheel.read(n)
-                    for n in wheel.namelist()
-                    if n.startswith("pixivink/")
-                }
-        else:
-            with tarfile.open(path, "r:gz") as archive:
-                for item in archive:
-                    if item.isfile() and not item.name.endswith("/PKG-INFO"):
-                        files[item.name.split("/", 1)[1]] = archive.extractfile(
-                            item
-                        ).read()
+        require(
+            path.stat().st_size <= MAX_BYTES
+            and sha256(path.read_bytes()) == manifest["files"][name],
+            "原件摘要不符：" + name,
+        )
+    # 不解压到磁盘，只接受本项目约定的模块、元数据和源码路径。
+    modules, files = {}, {}
+    prefix = "pixivink-" + tag[1:]
+    total = 0
+    with zipfile.ZipFile(directory / wheel) as bundle:
+        seen = set()
+        for entry in bundle.infolist():
+            name = entry.filename
+            total += entry.file_size
+            require(
+                total <= MAX_BYTES * 4
+                and name not in seen
+                and ".." not in PurePosixPath(name).parts
+                and name.startswith(("pixivink/", prefix + ".dist-info/"))
+                and (entry.external_attr >> 16) & 0o170000 in (0, 0o100000),
+                "wheel 成员异常",
+            )
+            seen.add(name)
+            if name.startswith("pixivink/"):
+                modules[name] = bundle.read(entry)
+        check_package(bundle.read(prefix + ".dist-info/METADATA"), tag)
+    with tarfile.open(directory / sdist, "r:gz") as bundle:
+        for item in bundle:
+            total += item.size
+            name = item.name.removeprefix(prefix + "/")
+            require(
+                item.isfile()
+                and name != item.name
+                and name not in files
+                and total <= MAX_BYTES * 8,
+                "源码包成员异常",
+            )
+            files[name] = bundle.extractfile(item).read()
+    check_package(files.pop("PKG-INFO"), tag)
     require(
         modules
         and modules
@@ -526,15 +603,8 @@ def verify_originals(directory, snapshot, sha):
     snapshot.verify_source(sha, files)
 
 
-def metadata(sha):
-    # 独立的历史补录格式，不伪造通用六平台构建或镜像证明。
-    manifest = {
-        "format": "pixivink-pypi-v1",
-        "version": TAG,
-        "source_branch": "main",
-        "source_sha": sha,
-        "files": ARTIFACTS,
-    }
+def metadata(manifest):
+    tag, sha = manifest["version"], manifest["source_sha"]
 
     def encoded(data):
         return (json.dumps(data, sort_keys=True) + "\n").encode()
@@ -542,17 +612,36 @@ def metadata(sha):
     build = encoded(manifest)
     return {
         SUMS: "".join(
-            f"{digest}  {name}\n" for name, digest in sorted(ARTIFACTS.items())
+            f"{digest}  {name}\n" for name, digest in sorted(manifest["files"].items())
         ).encode(),
         BUILD: build,
         COMPLETE: encoded(
-            {"version": TAG, "source_sha": sha, "build_sha256": sha256(build)}
+            {"version": tag, "source_sha": sha, "build_sha256": sha256(build)}
         ),
     }
 
 
-def notes(sha):
+def notes(manifest):
     url = GITEA_GIT.removesuffix(".git")
+    tag, sha = manifest["version"], manifest["source_sha"]
+    if tag == "v3.14.0":
+        return (
+            f"PixivInk 3.14.0 improves API compatibility, downloads and notebook examples.\n\n"
+            f"[Source commit]({url}/commit/{sha}) · [PyPI](https://pypi.org/project/pixivink/3.14.0/)\n\n"
+            "The wheel and source archive are the original PyPI distributions."
+        )
+    if tag != "v3.15.0":
+        previous = manifest["previous_tag"]
+        changes = (
+            f" · [Changes since {previous}]({url}/compare/{previous}...{sha})"
+            if previous
+            else ""
+        )
+        return (
+            f"PixivInk {tag[1:]} · Python SDK\n\n[Source commit]({url}/commit/{sha}){changes} · "
+            f"[API reference]({url}/src/commit/{sha}/docs/api.md)\n\n"
+            f"Install the wheel with `python -m pip install {filenames(tag)[0]}`."
+        )
     return (
         "PixivInk 3.15.0 adds advanced search, automatic pagination, an asyncio client, "
         "batch downloads and local novel parsing.\n\n"
@@ -566,21 +655,25 @@ def notes(sha):
     )
 
 
-def release_by_tag(api):
-    releases = api.pages("/releases", "读取 Gitea 发布记录", size_key="limit")
-    return index(releases, "tag_name", "Gitea 版本").get(TAG)
+def releases(api):
+    return index(
+        api.pages("/releases", "读取 Gitea 发布记录", size_key="limit"),
+        "tag_name",
+        "Gitea 版本",
+    )
 
 
-def validate_release(release, sha):
+def validate_release(release, manifest):
+    tag = manifest["version"]
     require(
-        release["tag_name"] == TAG
-        and release["target_commitish"] == sha
-        and release["name"] == TITLE
-        and release["body"].replace("\r\n", "\n") == notes(sha)
+        release["tag_name"] == tag
+        and release["target_commitish"] == manifest["source_sha"]
+        and release["name"] == "PixivInk " + tag[1:]
+        and release["body"].replace("\r\n", "\n") == notes(manifest)
         and release["prerelease"] is False
         and type(release["draft"]) is bool
         and type(release["id"]) is int
         and release["id"] > 0,
         "Gitea 同名版本身份、来源或正文冲突",
     )
-    return index(release["assets"], "name", "Gitea 附件")
+    return index(release["assets"] or [], "name", "Gitea 附件")

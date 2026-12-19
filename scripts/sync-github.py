@@ -3,22 +3,18 @@
 import re
 import sys
 from delivery import (
-    ARTIFACTS,
     COMPLETE,
     GITEA_GIT,
     GITHUB_GIT,
     REPO,
-    TAG,
+    TAG_PATTERN,
     encode,
     index,
-    metadata,
-    release_by_tag,
+    releases,
     require,
     session,
-    sha256,
-    validate_release,
-    verify_originals,
 )
+from versions import read_manifest, verified_files, version_number
 
 
 def github_release_body(body, tag):
@@ -44,27 +40,15 @@ def github_release_body(body, tag):
 
 class Version:
     def __init__(self, release, directory, source, target, snapshot, target_release):
-        self.tag = TAG
-        self.sha = snapshot.commit("refs/tags/" + TAG)
-        require(
-            self.sha and snapshot.ancestor(self.sha, snapshot.head),
-            "版本标签不在 main 历史中",
-        )
-        assets = validate_release(release, self.sha)
-        require(not release["draft"], "来源仍是草稿")
-        self.title = release["name"]
-        self.target_body = github_release_body(release["body"], TAG)
-        self.path = directory / TAG
+        self.tag = release["tag_name"]
+        require(TAG_PATTERN.fullmatch(self.tag), "未知正式版本格式")
+        self.path = directory / self.tag
         self.path.mkdir()
-        self.hashes = ARTIFACTS.copy()
-        self.hashes.update({k: sha256(v) for k, v in metadata(self.sha).items()})
-        require(assets.keys() == self.hashes.keys(), "Gitea 正式版本缺少原件或验收记录")
-        for name, expected in self.hashes.items():
-            require(
-                source.gitea_asset(assets[name], self.path / name) == expected,
-                "Gitea 附件摘要不符：" + name,
-            )
-        verify_originals(self.path, snapshot, self.sha)
+        manifest = read_manifest(source, release, snapshot, self.path)
+        self.sha = manifest["source_sha"]
+        self.title = release["name"]
+        self.target_body = github_release_body(release["body"], self.tag)
+        self.hashes = verified_files(source, release, snapshot, self.path, manifest)
         del self.hashes[COMPLETE]
         self.target = target_release
         self.asset_ids = {}
@@ -124,7 +108,7 @@ class Version:
             "GitHub 附件集合或身份已变化：" + self.tag,
         )
 
-    def sync(self, target):
+    def sync(self, target, *, latest):
         if self.target is None:
             current = target.pages(
                 "/releases", "复查 GitHub 同名版本", size_key="per_page"
@@ -165,7 +149,7 @@ class Version:
                 self.target_path,
                 "发布 GitHub 草稿",
                 method="PATCH",
-                payload={"draft": False, "make_latest": "false"},
+                payload={"draft": False, "make_latest": "true" if latest else "false"},
             )
             self.check_release(published)
             require(
@@ -194,22 +178,32 @@ def sync(directory, source, target, snapshot):
     )
     refs = {"refs/heads/main": snapshot.head}
     dest = snapshot.target()
-    release = release_by_tag(source)
-    version = None
-    if release is not None and not release["draft"] and not release["prerelease"]:
-        ref = "refs/tags/" + TAG
+    records = releases(source)
+    public = [
+        tag for tag, r in records.items() if not r["draft"] and not r["prerelease"]
+    ]
+    existing = index(
+        target.pages("/releases", "读取 GitHub Release", size_key="per_page"),
+        "tag_name",
+        "GitHub 版本",
+    )
+    versions = []
+    for tag in sorted(public, key=version_number):
+        ref = "refs/tags/" + tag
         require(ref in snapshot.refs, "Gitea 正式版本缺少标签")
         refs[ref] = snapshot.refs[ref]
-        existing = index(
-            target.pages("/releases", "读取 GitHub Release", size_key="per_page"),
-            "tag_name",
-            "GitHub 版本",
-        ).get(TAG)
         require(
-            existing is None or dest.get(ref) == refs[ref],
+            tag not in existing or dest.get(ref) == refs[ref],
             "GitHub 同名版本缺少匹配标签",
         )
-        version = Version(release, directory, source, target, snapshot, existing)
+        version = Version(
+            records[tag], directory, source, target, snapshot, existing.get(tag)
+        )
+        require(
+            not versions or snapshot.ancestor(versions[-1].sha, version.sha),
+            "已发布版本的来源历史分叉",
+        )
+        versions.append(version)
     changes = snapshot.changes(refs, dest)
     if changes:
         args = (
@@ -232,8 +226,11 @@ def sync(directory, source, target, snapshot):
         )
 
     verify_refs()
-    if version:
-        version.sync(target)
+    for version in versions:
+        version.sync(
+            target,
+            latest=version is versions[-1] and not (existing.keys() - set(public)),
+        )
         version.verify_delivery(target)
         verify_refs()
     print("GitHub main 同步完成", snapshot.head)

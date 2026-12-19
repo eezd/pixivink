@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import importlib
+import json
 from io import BytesIO
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from zipfile import ZipFile
 
 import yaml
@@ -20,6 +21,8 @@ d = importlib.import_module("delivery")
 release = importlib.import_module("release")
 sync = importlib.import_module("sync-github")
 resolve = importlib.import_module("resolve-release")
+builder = importlib.import_module("build_sdk")
+TAG = "v3.16.0"
 
 
 class Platform:
@@ -40,6 +43,18 @@ class Platform:
                 archived=False,
                 permissions={"push": True},
             )
+        if path == "/actions/runs/10":
+            return dict(
+                id=10,
+                path="release.yml@refs/heads/main",
+                event="workflow_dispatch",
+                head_sha=self.sha,
+                head_branch="main",
+                run_attempt=1,
+                status="completed",
+            )
+        if path == "/actions/runs/10/attempts/1/jobs":
+            return {"jobs": [dict(id=18, status="completed")]}
         if path == "/actions/permissions":
             return {"enabled": self.enabled}
         if path == "/tags" and method == "POST":
@@ -48,7 +63,7 @@ class Platform:
                 "commit": {"sha": payload["target"]},
             }
             return self.tag
-        if path == "/tags/" + d.TAG:
+        if path == "/tags/" + TAG:
             return self.tag
         if path == "/releases" and method == "POST":
             self.release = dict(
@@ -107,7 +122,9 @@ class Delivery(unittest.TestCase):
         name = "pixivink/example.py"
         content = b"# test\n"
         (origin / name).write_bytes(content)
-        git("add", name)
+        self.project = b'[tool.poetry]\nname="pixivink"\nversion="3.16.0"\n'
+        (origin / "pyproject.toml").write_bytes(self.project)
+        git("add", name, "pyproject.toml")
         git(
             "-c",
             "user.email=ci@example.invalid",
@@ -123,32 +140,53 @@ class Delivery(unittest.TestCase):
         ):
             self.snapshot = d.Snapshot(self.runtime, True)
         self.sha = self.snapshot.head
-        with ZipFile(self.root / "test.whl", "w") as bundle:
+        wheel, sdist = d.filenames(TAG)
+        meta = b"Name: pixivink\nVersion: 3.16.0\n"
+        with ZipFile(self.root / wheel, "w") as bundle:
             bundle.writestr(name, content)
-        with tarfile.open(self.root / "test.tar.gz", "w:gz") as bundle:
-            item = tarfile.TarInfo("test/" + name)
-            item.size = len(content)
-            bundle.addfile(item, BytesIO(content))
-        hashes = {
-            n: d.sha256((self.root / n).read_bytes())
-            for n in ("test.whl", "test.tar.gz")
-        }
-        mock = patch.dict(d.ARTIFACTS, hashes, clear=True)
-        mock.start()
-        self.addCleanup(mock.stop)
+            bundle.writestr("pixivink-3.16.0.dist-info/METADATA", meta)
+        with tarfile.open(self.root / sdist, "w:gz") as bundle:
+            for filename, data in [
+                (name, content),
+                ("pyproject.toml", self.project),
+                ("PKG-INFO", meta),
+            ]:
+                item = tarfile.TarInfo("pixivink-3.16.0/" + filename)
+                item.size = len(data)
+                bundle.addfile(item, BytesIO(data))
+        self.info = dict(
+            schema=1,
+            source_branch="main",
+            source_sha=self.sha,
+            source_branch_head=self.sha,
+            control_sha=self.sha,
+            release_inputs={"source_sha": "", "source_branch": "main"},
+            version=TAG,
+            release_run_id=10,
+            release_run_attempt=1,
+            release_request_id="11111111-2222-4333-8444-555555555555",
+        )
+        self.source.root = "https://example.org"
+        self.source.open = lambda *a: BytesIO(
+            b"2026-01-01 PIXIVINK_SOURCE_V2 " + json.dumps(self.info).encode() + b"\n"
+        )
+        self.source.sha = self.sha
 
     def publish(self):
         def upload(api, release_id, path):
             return api.upload(api.release, path.name, path)["id"]
 
         try:
-            with patch.object(release, "upload", upload):
-                release.publish(self.source, self.snapshot, self.root, self.sha)
+            with (
+                patch.object(release, "upload", upload),
+                patch.object(release, "build"),
+            ):
+                release.deliver(self.source, self.snapshot, self.root, self.info)
         finally:
             # 下一次 Actions 会重新 fetch，失败之前创建的标签仍然存在。
-            if self.source.tag and "refs/tags/" + d.TAG not in self.snapshot.refs:
-                self.snapshot.git("tag", d.TAG, self.sha)
-                self.snapshot.refs["refs/tags/" + d.TAG] = self.sha
+            if self.source.tag and "refs/tags/" + TAG not in self.snapshot.refs:
+                self.snapshot.git("tag", TAG, self.sha)
+                self.snapshot.refs["refs/tags/" + TAG] = self.sha
 
     def mirror(self):
         with TemporaryDirectory(dir=self.root) as directory:
@@ -182,9 +220,12 @@ class Delivery(unittest.TestCase):
 
     def test_conflicting_source(self):
         with self.assertRaisesRegex(RuntimeError, "Git 文件与 PyPI"):
-            self.snapshot.verify_source(self.sha, {"pixivink/example.py": b"changed"})
-        (self.root / "test.whl").write_bytes(b"changed")
-        with self.assertRaisesRegex(RuntimeError, "原件摘要"):
+            self.snapshot.verify_source(
+                self.sha,
+                {"pixivink/example.py": b"changed", "pyproject.toml": self.project},
+            )
+        self.info["version"] = "v3.17.0"
+        with self.assertRaisesRegex(RuntimeError, "来源或身份"):
             self.publish()
         self.assertEqual(self.source.writes, [])
 
@@ -199,7 +240,7 @@ class Delivery(unittest.TestCase):
         self.source.release["assets"][0]["id"] += 100
         self.source.files[d.SUMS] = b"changed"
         self.source.writes.clear()
-        with self.assertRaisesRegex(RuntimeError, "附件内容"):
+        with self.assertRaisesRegex(RuntimeError, "附件摘要"):
             self.publish()
         self.assertEqual(self.source.writes, [])
 
@@ -223,7 +264,7 @@ class Delivery(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "正文冲突"):
             self.mirror()
         self.target.release["body"] = sync.github_release_body(
-            self.source.release["body"], d.TAG
+            self.source.release["body"], TAG
         )
         self.target.files[d.BUILD] = b"invalid"
         with self.assertRaisesRegex(RuntimeError, "附件内容"):
@@ -239,6 +280,65 @@ class Delivery(unittest.TestCase):
         self.mirror()
         self.assertFalse(self.target.release["draft"])
 
+    def test_resume_missing_proof_requires_independent_evidence(self):
+        self.publish()
+        self.source.files.pop(d.COMPLETE)
+        self.source.release["assets"].pop()
+        self.source.writes.clear()
+        with patch.object(self.source, "open", return_value=BytesIO(b"no evidence")):
+            with self.assertRaisesRegex(RuntimeError, "原始解析记录"):
+                self.publish()
+        self.assertEqual(self.source.writes, [])
+        self.publish()
+        self.assertEqual(self.source.writes, [(d.COMPLETE, False)])
+
+    def test_build_failure_creates_nothing(self):
+        with patch.object(release, "build", side_effect=RuntimeError("failed")):
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                release.deliver(self.source, self.snapshot, self.root, self.info)
+        self.assertFalse(self.source.writes)
+
+    def test_branch_or_version_conflict_stops_before_build(self):
+        for field, value in [
+            ("source_sha", "f" * 40),
+            ("source_branch_head", "0" * 40),
+            ("control_sha", "0" * 40),
+            ("version", "v3.17.0"),
+        ]:
+            with (
+                patch.object(release, "build") as build,
+                self.assertRaises(RuntimeError),
+            ):
+                release.deliver(
+                    self.source, self.snapshot, self.root, {**self.info, field: value}
+                )
+            build.assert_not_called()
+        self.assertFalse(self.source.writes)
+
+    def test_multi_version_sync_preflights_every_tag(self):
+        self.publish()
+        versions = ["v3.14.0", "v3.15.0", TAG]
+        records = {v: dict(self.source.release, tag_name=v) for v in reversed(versions)}
+        records["v3.17.0"] = dict(self.source.release, draft=True)
+        for v in versions[:-1]:
+            self.snapshot.git("tag", v, self.sha)
+            self.snapshot.refs["refs/tags/" + v] = self.sha
+        with (
+            patch.object(sync, "releases", return_value=records),
+            patch.object(sync, "Version") as factory,
+        ):
+            entries = [Mock(sha=self.sha) for _ in versions]
+            factory.side_effect = entries
+            self.mirror()
+            self.assertEqual(
+                [call.args[0]["tag_name"] for call in factory.call_args_list], versions
+            )
+            for entry in entries:
+                entry.sync.assert_called_once_with(
+                    self.target, latest=entry is entries[-1]
+                )
+        self.assertEqual(self.snapshot.target(), self.snapshot.refs)
+
     def test_tag_conflict(self):
         self.publish()
         self.source.writes.clear()
@@ -246,7 +346,7 @@ class Delivery(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "标签"):
             self.publish()
         with self.assertRaisesRegex(RuntimeError, "TAG"):
-            self.snapshot.changes(self.snapshot.refs, {"refs/tags/" + d.TAG: "0" * 40})
+            self.snapshot.changes(self.snapshot.refs, {"refs/tags/" + TAG: "0" * 40})
         self.assertFalse(self.source.writes)
 
 
@@ -264,15 +364,66 @@ class Contracts(unittest.TestCase):
             body = f"[link]({old}{suffix}) {old}-other {old}2 https://example.org/file {new}/src/commit/a/b"
             with patch.object(sync, "GITHUB_GIT", new + ".git"):
                 self.assertEqual(
-                    sync.github_release_body(body, d.TAG), body.replace(old, new, 1)
+                    sync.github_release_body(body, TAG), body.replace(old, new, 1)
                 )
         long_body = sync.github_release_body(old + "\n" + "x" * 126000, "v1/test")
         self.assertLessEqual(len(long_body), 125000)
         self.assertIn("https://github.com/eezd/pixivink/commits/v1%2Ftest", long_body)
         self.assertNotIn(old, long_body)
 
+    def test_candidate_rejects_links_unknown_and_oversized_members(self):
+        for name, kind, size in [
+            ("other", tarfile.REGTYPE, 1),
+            (d.filenames(TAG)[0], tarfile.SYMTYPE, 0),
+            (d.filenames(TAG)[0], tarfile.REGTYPE, 3),
+        ]:
+            data = BytesIO()
+            with tarfile.open(fileobj=data, mode="w") as bundle:
+                item = tarfile.TarInfo("dist/" + name)
+                item.size, item.type = size, kind
+                bundle.addfile(item, BytesIO(b"abc"))
+            data.seek(0)
+            with (
+                TemporaryDirectory() as tmp,
+                patch.object(builder, "MAX_BYTES", 2),
+                self.assertRaisesRegex(RuntimeError, "构建产物"),
+            ):
+                builder.receive(data, Path(tmp), TAG)
+
+    def test_frozen_version_from_pyproject(self):
+        sha = "a" * 40
+        values = {
+            "CONTROL_REF": "refs/heads/main",
+            "CONTROL_SHA": sha,
+            "CI_RUN_ID": "12",
+            "CI_RUN_ATTEMPT": "1",
+            "SOURCE_BRANCH": "main",
+            "GITEA_RELEASE_TOKEN": "test",
+        }
+        for value in ("", sha):
+            with (
+                patch.dict(os.environ, dict(values, SOURCE_SHA=value), clear=True),
+                patch.object(
+                    resolve,
+                    "request",
+                    side_effect=[
+                        {"commit": {"id": sha}},
+                        {"commit": {"committer": {"date": "2026-01-01T00:00:00Z"}}},
+                    ],
+                ),
+                patch.object(
+                    resolve,
+                    "git",
+                    return_value=Mock(
+                        returncode=0,
+                        stdout=b'[tool.poetry]\nname="pixivink"\nversion="3.16.0"\n',
+                    ),
+                ),
+            ):
+                self.assertEqual(resolve.resolve()["version"], TAG)
+
     def test_manual_workflows(self):
-        for name in ("release", "sync-github"):
+        for name in ("release", "sync-github", "promote-main"):
             text = (ROOT / ".gitea/workflows" / (name + ".yml")).read_text()
             workflow = yaml.load(text, Loader=yaml.BaseLoader)
             self.assertEqual(list(workflow["on"]), ["workflow_dispatch"])

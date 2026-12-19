@@ -1,4 +1,4 @@
-"""在 Gitea 上补录已发布的 PixivInk 3.15.0，不构建或上传到 PyPI。"""
+"""仅在 Gitea 发布已冻结的稳定版。历史版本复用 PyPI 原件。"""
 
 import json
 import os
@@ -7,46 +7,64 @@ import sys
 import urllib.request
 import uuid
 
+from build_sdk import build
 from delivery import (
-    ARTIFACTS,
+    BUILD,
     COMPLETE,
+    HISTORY,
+    MAX_BYTES,
+    TAG_PATTERN,
     NoRedirect,
-    TAG,
-    TITLE,
     encode,
+    filenames,
+    historical_manifest,
     metadata,
     notes,
-    release_by_tag,
+    releases,
     require,
     session,
     sha256,
     validate_release,
     verify_originals,
 )
+from versions import (
+    CHECKS,
+    hashes,
+    read_manifest,
+    validate_manifest,
+    verified_files,
+    verify_context,
+    version_number,
+)
 
 
-def fetch_originals(directory):
+def fetch_originals(directory, manifest):
     opener = urllib.request.build_opener(NoRedirect)
+    version = manifest["version"][1:]
     with opener.open(
-        "https://pypi.org/pypi/pixivink/3.15.0/json", timeout=30
+        f"https://pypi.org/pypi/pixivink/{version}/json", timeout=30
     ) as response:
         files = json.load(response)["urls"]
+    expected = manifest["files"]
     require(
-        len(files) == len(ARTIFACTS)
-        and {f["filename"] for f in files} == ARTIFACTS.keys(),
+        len(files) == len(expected)
+        and {f["filename"] for f in files} == expected.keys(),
         "PyPI 原件清单有变化",
     )
     for item in files:
         name = item["filename"]
         require(
-            item["digests"]["sha256"] == ARTIFACTS[name]
+            item["digests"]["sha256"] == expected[name]
             and not item["yanked"]
             and item["url"].startswith("https://files.pythonhosted.org/packages/"),
             "PyPI 来源或摘要不符",
         )
         with opener.open(item["url"], timeout=30) as response:
-            data = response.read(2**20)
-        require(sha256(data) == ARTIFACTS[name], "下载的 PyPI 附件不符")
+            data = response.read(MAX_BYTES + 1)
+        require(
+            len(data) <= MAX_BYTES and sha256(data) == expected[name],
+            "下载的 PyPI 附件不符",
+        )
         (directory / name).write_bytes(data)
 
 
@@ -76,60 +94,132 @@ def upload(source, release_id, path):
     return asset["id"]
 
 
-def confirm_tag(source, sha):
-    tag = source.json("/tags/" + TAG, "检查版本标签")
-    require(tag["name"] == TAG and tag["commit"]["sha"] == sha, "标签指向不同提交")
+def confirm_tag(source, manifest):
+    tag = manifest["version"]
+    current = source.json("/tags/" + tag, "检查版本标签")
+    require(
+        current["name"] == tag and current["commit"]["sha"] == manifest["source_sha"],
+        "标签指向不同提交",
+    )
 
 
-def publish(source, snapshot, directory, sha):
-    verify_originals(directory, snapshot, sha)
-    expected = ARTIFACTS.copy()
-    for name, data in metadata(sha).items():
+def previous_tag(source, snapshot, records, info, directory):
+    candidates = []
+    for tag, record in records.items():
+        if record["draft"] or record["prerelease"] or tag == info["version"]:
+            continue
+        require(TAG_PATTERN.fullmatch(tag), "未知正式版本，停止选择基线")
+        path = directory / tag
+        path.mkdir()
+        manifest = read_manifest(source, record, snapshot, path)
+        verified_files(source, record, snapshot, path, manifest)
+        require(
+            snapshot.ancestor(manifest["source_sha"], info["source_sha"])
+            and version_number(tag) < version_number(info["version"]),
+            "来源或版本未在已发布基线上前进",
+        )
+        candidates.append(tag)
+    return max(candidates, key=version_number, default=None)
+
+
+def verify_recovery(source, manifest):
+    # 历史原件由控制代码固定。新构建还必须得到旧运行中独立保存的原始输入证明。
+    if manifest["version"] in HISTORY:
+        return
+    run = manifest["release_run_id"]
+    attempt = manifest["release_run_attempt"]
+    route = f"/actions/runs/{run}"
+    prior = source.json(route, "核验原发布任务")
+    require(
+        prior["id"] == run
+        and prior["event"] == "workflow_dispatch"
+        and prior["path"] == "release.yml@refs/heads/main"
+        and prior["head_sha"] == manifest["control_sha"]
+        and prior["head_branch"] == "main"
+        and (
+            prior["run_attempt"] > attempt
+            or (prior["run_attempt"] == attempt and prior["status"] == "completed")
+        ),
+        "原发布任务仍在执行或身份不符",
+    )
+    jobs = source.json(f"{route}/attempts/{attempt}/jobs", "核验原发布作业")["jobs"]
+    require(
+        len(jobs) == 1 and jobs[0]["status"] == "completed",
+        "原作业未结束或无法唯一定位",
+    )
+    job = jobs[0]["id"]
+    with source.open(
+        source.root + f"/actions/jobs/{job}/logs", "核验原始输入"
+    ) as response:
+        lines = response.read(16 * 1024 * 1024 + 1)
+    require(len(lines) <= 16 * 1024 * 1024, "原作业日志超限")
+    marker = b"PIXIVINK_SOURCE_V2 "
+    evidence = [
+        json.loads(line.split(marker, 1)[1])
+        for line in lines.splitlines()
+        if marker in line
+    ]
+    original = {
+        k: v
+        for k, v in manifest.items()
+        if k not in ("files", "format", "previous_tag", "checks")
+    }
+    require(evidence == [original], "原始解析记录与发行清单不一致")
+
+
+def publish(source, snapshot, directory, manifest, record):
+    tag, sha = manifest["version"], manifest["source_sha"]
+    validate_manifest(manifest, tag, snapshot)
+    verify_originals(directory, snapshot, manifest)
+    expected = hashes(manifest)
+    for name, data in metadata(manifest).items():
         (directory / name).write_bytes(data)
-        expected[name] = sha256(data)
-    release = release_by_tag(source)
-    ref = "refs/tags/" + TAG
+    ref = "refs/tags/" + tag
+    title = "PixivInk " + tag[1:]
     if ref in snapshot.refs:
         require(snapshot.commit(ref) == sha, "现有标签对应其他提交")
     else:
-        require(release is None, "已有同名版本但缺少标签")
+        require(record is None, "已有同名版本但缺少标签")
         source.json(
             "/tags",
             "创建固定版本标签",
             method="POST",
-            payload={"tag_name": TAG, "target": sha, "message": TITLE},
+            payload={"tag_name": tag, "target": sha, "message": title},
         )
-    confirm_tag(source, sha)
-    if release is None:
-        require(release_by_tag(source) is None, "同名版本已出现")
-        release = source.json(
+    confirm_tag(source, manifest)
+    if record is None:
+        require(tag not in releases(source), "同名版本已出现")
+        record = source.json(
             "/releases",
             "创建 Gitea 草稿",
             method="POST",
             payload={
-                "tag_name": TAG,
+                "tag_name": tag,
                 "target_commitish": sha,
-                "name": TITLE,
-                "body": notes(sha),
+                "name": title,
+                "body": notes(manifest),
                 "draft": True,
                 "prerelease": False,
             },
         )
-        require(release["draft"] is True, "创建草稿失败")
-    assets = validate_release(release, sha)
-    draft = release["draft"]
-    release_id = release["id"]
+        require(record["draft"] is True, "创建草稿失败")
+    assets = validate_release(record, manifest)
+    draft = record["draft"]
+    release_id = record["id"]
     path = f"/releases/{release_id}"
     ids = {name: item["id"] for name, item in assets.items()}
     require(ids.keys() <= expected.keys(), "存在未知附件")
-    if not draft:
-        require(ids.keys() == expected.keys(), "已发布版本缺少验收证据，保留现场")
-    else:
+    if draft:
         require(COMPLETE not in ids, "草稿不应带有完成记录")
+    else:
+        require(
+            ids.keys() == expected.keys() - {COMPLETE},
+            "正式版本已有完成证明或原件不完整",
+        )
 
     def recheck(verify=False):
         current = source.json(path, "核对 Gitea 发布记录")
-        observed = validate_release(current, sha)
+        observed = validate_release(current, manifest)
         require(
             current["id"] == release_id
             and current["draft"] is draft
@@ -146,20 +236,76 @@ def publish(source, snapshot, directory, sha):
 
     recheck(True)
     if draft:
-        for name in sorted(expected.keys() - ids.keys() - {COMPLETE}):
-            recheck()
-            ids[name] = upload(source, release_id, directory / name)
+        for name in [BUILD, *sorted(expected.keys() - {BUILD, COMPLETE})]:
+            if name not in ids:
+                recheck()
+                ids[name] = upload(source, release_id, directory / name)
         recheck(True)
-        confirm_tag(source, sha)
+        confirm_tag(source, manifest)
         result = source.json(
             path, "发布已核验的草稿", method="PATCH", payload={"draft": False}
         )
         require(result["id"] == release_id and result["draft"] is False, "发布状态不明")
         draft = False
-        recheck(True)
-        ids[COMPLETE] = upload(source, release_id, directory / COMPLETE)
-    confirm_tag(source, sha)
+    confirm_tag(source, manifest)
+    recheck(True)
+    ids[COMPLETE] = upload(source, release_id, directory / COMPLETE)
+    confirm_tag(source, manifest)
     return recheck(True)["html_url"]
+
+
+def deliver(source, snapshot, directory, info):
+    verify_context(info, snapshot)
+    sha, tag = info["source_sha"], info["version"]
+    records = releases(source)
+    record = records.get(tag)
+    if tag in HISTORY:
+        require(HISTORY[tag][0] == sha, "历史版本必须指定原始提交 SHA")
+    prior = None
+    if record is not None:
+        require(
+            record["target_commitish"] == sha and not record["prerelease"],
+            "同名版本的来源或发布类型冲突",
+        )
+        assets = {a["name"] for a in record["assets"] or []}
+        if assets or not record["draft"]:
+            prior = read_manifest(source, record, snapshot, directory)
+            if not record["draft"]:
+                verified_files(
+                    source,
+                    record,
+                    snapshot,
+                    directory,
+                    prior,
+                    allow_missing_proof=COMPLETE not in assets,
+                )
+                confirm_tag(source, prior)
+                if COMPLETE in assets:
+                    return record["html_url"]
+            verify_recovery(source, prior)
+            if not record["draft"]:
+                return publish(source, snapshot, directory, prior, record)
+    if tag in HISTORY:
+        manifest = historical_manifest(tag)
+        fetch_originals(directory, manifest)
+    else:
+        previous = previous_tag(source, snapshot, records, info, directory)
+        build(snapshot, info, directory)
+        files = {
+            name: sha256((directory / name).read_bytes()) for name in filenames(tag)
+        }
+        manifest = prior or dict(
+            info,
+            format="pixivink-sdk-v2",
+            previous_tag=previous,
+            checks=CHECKS,
+            files=files,
+        )
+        require(
+            manifest["files"] == files and manifest["previous_tag"] == previous,
+            "候选与草稿不符，保留现场",
+        )
+    return publish(source, snapshot, directory, manifest, record)
 
 
 def main():
@@ -170,23 +316,18 @@ def main():
             "任务上下文路径不符",
         )
         info = json.loads(context.read_bytes())
-        sha = info["source_sha"]
         require(
-            info["schema"] == 1
-            and info["source_branch"] == "main"
-            and info["version"] == TAG
-            and info["control_sha"] == os.environ["CONTROL_SHA"]
+            info["control_sha"] == os.environ["CONTROL_SHA"]
             and info["release_run_id"] == int(os.environ["CI_RUN_ID"])
-            and info["release_run_attempt"] == int(os.environ["CI_RUN_ATTEMPT"])
-            and info["release_inputs"]["source_branch"] == "main"
-            and (info["release_inputs"]["source_sha"] or info["source_branch_head"])
-            == sha
-            and snapshot.ancestor(sha, info["source_branch_head"])
-            and snapshot.ancestor(info["source_branch_head"], snapshot.head),
+            and info["release_run_attempt"] == int(os.environ["CI_RUN_ATTEMPT"]),
             "来源上下文不一致",
         )
-        fetch_originals(directory)
-        print("Gitea 发布验收完成", TAG, sha, publish(source, snapshot, directory, sha))
+        print(
+            "Gitea 发布验收完成",
+            info["version"],
+            info["source_sha"],
+            deliver(source, snapshot, directory, info),
+        )
 
 
 if __name__ == "__main__":

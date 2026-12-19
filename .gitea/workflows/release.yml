@@ -1,10 +1,10 @@
-name: Manual release (PixivInk 3.15.0)
-run-name: Backfill v3.15.0 from ${{ inputs.source_branch }}
+name: Manual release (PixivInk)
+run-name: Publish Python SDK from ${{ inputs.source_branch }}
 on:
   workflow_dispatch:
     inputs:
       source_branch:
-        description: Published Python package source (main only)
+        description: Stable Python SDK source (main only)
         required: true
         default: main
         type: string
@@ -45,7 +45,10 @@ jobs:
           GITEA_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           RELEASE_CONTEXT: ${{ runner.temp }}/pixivink-release-${{ gitea.run_id }}-${{ gitea.run_attempt }}.json
         run: python3 scripts/resolve-release.py
-      - name: Verify PyPI originals against a fresh Git snapshot and publish on Gitea
+      - name: Install isolated build tools for new SDK releases
+        if: ${{ steps.source.outputs.build_sdk == 'true' }}
+        run: apt-get install -y --no-install-recommends docker.io
+      - name: Verify, build and publish the frozen Python version on Gitea
         env:
           CONTROL_REF: ${{ gitea.ref }}
           CONTROL_SHA: ${{ gitea.sha }}
@@ -54,7 +57,15 @@ jobs:
           CI_RUN_ID: ${{ gitea.run_id }}
           CI_RUN_ATTEMPT: ${{ gitea.run_attempt }}
           CI_AUTH_DIR: ${{ runner.temp }}/pixivink-release-${{ gitea.run_id }}-${{ gitea.run_attempt }}
+          DOCKER_CONFIG: ${{ runner.temp }}/pixivink-release-${{ gitea.run_id }}-${{ gitea.run_attempt }}/docker
         run: python3 scripts/release.py
+      - name: Remove candidate resources for this attempt
+        if: ${{ always() && steps.source.outputs.build_sdk == 'true' }}
+        env:
+          CI_RUN_ID: ${{ gitea.run_id }}
+          CI_RUN_ATTEMPT: ${{ gitea.run_attempt }}
+          DOCKER_CONFIG: ${{ runner.temp }}/pixivink-release-${{ gitea.run_id }}-${{ gitea.run_attempt }}/docker
+        run: python3 scripts/build_sdk.py --cleanup
       - name: Remove this run's authentication files
         if: ${{ always() }}
         env:
